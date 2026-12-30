@@ -1,0 +1,387 @@
+/// Official RFC 6570 extended and negative test suites:
+/// - 100% of `extended-tests.json` (53/53 cases: Additional Examples 1..8)
+/// - 100% of `negative-tests.json` (36/36 cases: Failure Tests)
+/// Plus additional strict RFC 6570 §2.1/§2.2/§2.4 edge cases and JSON bridge tests.
+/// Ported from `uri-templates/uritemplate-test` @ `4171dac22aa67fc710b3f6df308a50bd08552986`.
+namespace uri_template
+
+/// Helper: assert expansion fails (either at parse time or expansion time).
+priv fn assert_expand_fails(template: str, vars: Vars) needs { std.r#test.Asserts } {
+    let r: Result<str, TemplateError> = try expand(template, vars)
+    assert r.is_err()
+}
+
+/// Helper: assert template fails specifically at parse/validate with the expected `ErrorKind`.
+priv fn assert_parse_err_kind(template: str, want_kind: ErrorKind) needs { std.r#test.Asserts } {
+    let rv: Result<(), TemplateError> = try validate(template)
+    let rp: Result<Template, TemplateError> = try Template.parse(template)
+    match (rv, rp) {
+        (.Err(ev), .Err(ep)) => {
+            assert ev.kind == want_kind
+            assert ep.kind == want_kind
+            assert ev.byte_offset == ep.byte_offset
+        },
+        _ => assert false,
+    }
+}
+
+// ============================================================================
+// Part 1: extended-tests.json (53/53 cases)
+// ============================================================================
+
+test "extended-tests.json: Additional Examples 1 (13 cases via Vars.from_json)" {
+    let json_vars: str = r#"{
+        "id": "person",
+        "token": "12345",
+        "fields": ["id", "name", "picture"],
+        "format": "json",
+        "q": "URI Templates",
+        "page": "5",
+        "lang": "en",
+        "geocode": ["37.76", "-122.427"],
+        "first_name": "John",
+        "last.name": "Doe",
+        "Some%20Thing": "foo",
+        "number": 6,
+        "long": 37.76,
+        "lat": -122.427,
+        "group_id": "12345",
+        "query": "PREFIX dc: <http://purl.org/dc/elements/1.1/> SELECT ?book ?who WHERE { ?book dc:creator ?who }",
+        "uri": "http://example.org/?uri=http%3A%2F%2Fexample.org%2F",
+        "word": "drücken",
+        "Stra%C3%9Fe": "Grüner Weg",
+        "random": "šöäŸœñê€£¥‡ÑÒÓÔÕÖ×ØÙÚàáâãäåæçÿ",
+        "assoc_special_chars": { "šöäŸœñê€£¥‡ÑÒÓÔÕ": "Ö×ØÙÚàáâãäåæçÿ" }
+    }"#
+    let vars: Vars = Vars.from_json(json_vars)?
+
+    assert_expand_eq("{/id*}", vars, "/person")?
+    assert_expand_eq(
+        "{/id*}{?fields,first_name,last.name,token}",
+        vars,
+        "/person?fields=id,name,picture&first_name=John&last.name=Doe&token=12345",
+    )?
+    assert_expand_eq(
+        "/search.{format}{?q,geocode,lang,locale,page,result_type}",
+        vars,
+        "/search.json?q=URI%20Templates&geocode=37.76,-122.427&lang=en&page=5",
+    )?
+    assert_expand_eq("/test{/Some%20Thing}", vars, "/test/foo")?
+    assert_expand_eq("/set{?number}", vars, "/set?number=6")?
+    assert_expand_eq("/loc{?long,lat}", vars, "/loc?long=37.76&lat=-122.427")?
+    assert_expand_eq(
+        "/base{/group_id,first_name}/pages{/page,lang}{?format,q}",
+        vars,
+        "/base/12345/John/pages/5/en?format=json&q=URI%20Templates",
+    )?
+    assert_expand_eq(
+        "/sparql{?query}",
+        vars,
+        "/sparql?query=PREFIX%20dc%3A%20%3Chttp%3A%2F%2Fpurl.org%2Fdc%2Felements%2F1.1%2F%3E%20SELECT%20%3Fbook%20%3Fwho%20WHERE%20%7B%20%3Fbook%20dc%3Acreator%20%3Fwho%20%7D",
+    )?
+    assert_expand_eq(
+        "/go{?uri}",
+        vars,
+        "/go?uri=http%3A%2F%2Fexample.org%2F%3Furi%3Dhttp%253A%252F%252Fexample.org%252F",
+    )?
+    assert_expand_eq("/service{?word}", vars, "/service?word=dr%C3%BCcken")?
+    assert_expand_eq("/lookup{?Stra%C3%9Fe}", vars, "/lookup?Stra%C3%9Fe=Gr%C3%BCner%20Weg")?
+    assert_expand_eq(
+        "{random}",
+        vars,
+        "%C5%A1%C3%B6%C3%A4%C5%B8%C5%93%C3%B1%C3%AA%E2%82%AC%C2%A3%C2%A5%E2%80%A1%C3%91%C3%92%C3%93%C3%94%C3%95%C3%96%C3%97%C3%98%C3%99%C3%9A%C3%A0%C3%A1%C3%A2%C3%A3%C3%A4%C3%A5%C3%A6%C3%A7%C3%BF",
+    )?
+    assert_expand_eq(
+        "{?assoc_special_chars*}",
+        vars,
+        "?%C5%A1%C3%B6%C3%A4%C5%B8%C5%93%C3%B1%C3%AA%E2%82%AC%C2%A3%C2%A5%E2%80%A1%C3%91%C3%92%C3%93%C3%94%C3%95=%C3%96%C3%97%C3%98%C3%99%C3%9A%C3%A0%C3%A1%C3%A2%C3%A3%C3%A4%C3%A5%C3%A6%C3%A7%C3%BF",
+    )?
+}
+
+test "extended-tests.json: Additional Examples 2, 3, 4, 5 (17 cases)" {
+    // Additional Examples 2 (2 cases)
+    let vars2: Vars = Vars.new()
+        .set_list("id", ["person", "albums"])
+        .set_str("token", "12345")
+        .set_list("fields", ["id", "name", "picture"])
+        .set_str("format", "atom")
+        .set_str("q", "URI Templates")
+        .set_str("page", "10")
+        .set_str("start", "5")
+        .set_str("lang", "en")
+        .set_list("geocode", ["37.76", "-122.427"])
+    assert_expand_eq("{/id*}", vars2, "/person/albums")?
+    assert_expand_eq("{/id*}{?fields,token}", vars2, "/person/albums?fields=id,name,picture&token=12345")?
+
+    // Additional Examples 3: Empty Variables (6 cases)
+    let vars3: Vars = Vars.new()
+        .set_list("empty_list", [])
+        .set_assoc("empty_assoc", [])
+    assert_expand_eq("{/empty_list}", vars3, "")?
+    assert_expand_eq("{/empty_list*}", vars3, "")?
+    assert_expand_eq("{?empty_list}", vars3, "")?
+    assert_expand_eq("{?empty_list*}", vars3, "")?
+    assert_expand_eq("{?empty_assoc}", vars3, "")?
+    assert_expand_eq("{?empty_assoc*}", vars3, "")?
+
+    // Additional Examples 4: Numeric Keys (5 cases)
+    let vars4: Vars = Vars.new()
+        .set_str("42", "The Answer to the Ultimate Question of Life, the Universe, and Everything")
+        .set_list("1337", ["leet", "as", "it", "can", "be"])
+        .set_assoc("german", [("11", "elf"), ("12", "zwölf")])
+    assert_expand_eq("{42}", vars4, "The%20Answer%20to%20the%20Ultimate%20Question%20of%20Life%2C%20the%20Universe%2C%20and%20Everything")?
+    assert_expand_eq("{?42}", vars4, "?42=The%20Answer%20to%20the%20Ultimate%20Question%20of%20Life%2C%20the%20Universe%2C%20and%20Everything")?
+    assert_expand_eq("{1337}", vars4, "leet,as,it,can,be")?
+    assert_expand_eq("{?1337*}", vars4, "?1337=leet&1337=as&1337=it&1337=can&1337=be")?
+    assert_expand_one_of("{?german*}", vars4, ["?11=elf&12=zw%C3%B6lf", "?12=zw%C3%B6lf&11=elf"])?
+
+    // Additional Examples 5: Explode Combinations (4 cases)
+    let vars5: Vars = Vars.new()
+        .set_str("id", "admin")
+        .set_str("token", "12345")
+        .set_str("tab", "overview")
+        .set_assoc("keys", [("key1", "val1"), ("key2", "val2")])
+    assert_expand_one_of("{?id,token,keys*}", vars5, [
+        "?id=admin&token=12345&key1=val1&key2=val2",
+        "?id=admin&token=12345&key2=val2&key1=val1",
+    ])?
+    assert_expand_one_of("{/id}{?token,keys*}", vars5, [
+        "/admin?token=12345&key1=val1&key2=val2",
+        "/admin?token=12345&key2=val2&key1=val1",
+    ])?
+    assert_expand_one_of("{?id,token}{&keys*}", vars5, [
+        "?id=admin&token=12345&key1=val1&key2=val2",
+        "?id=admin&token=12345&key2=val2&key1=val1",
+    ])?
+    assert_expand_one_of("/user{/id}{?token,tab}{&keys*}", vars5, [
+        "/user/admin?token=12345&tab=overview&key1=val1&key2=val2",
+        "/user/admin?token=12345&tab=overview&key2=val2&key1=val1",
+    ])?
+}
+
+test "extended-tests.json: Additional Examples 6, 7, 8 (23 cases)" {
+    // Additional Examples 6: Reserved Expansion (12 cases)
+    let vars6: Vars = Vars.new()
+        .set_str("id", "admin%2F")
+        .set_str("not_pct", "%foo")
+        .set_list("list", ["red%25", "%2Fgreen", "blue "])
+        .set_assoc("keys", [("key1", "val1%2F"), ("key2", "val2%2F")])
+    assert_expand_eq("{+id}", vars6, "admin%2F")?
+    assert_expand_eq("{#id}", vars6, "#admin%2F")?
+    assert_expand_eq("{id}", vars6, "admin%252F")?
+    assert_expand_eq("{+not_pct}", vars6, "%25foo")?
+    assert_expand_eq("{#not_pct}", vars6, "#%25foo")?
+    assert_expand_eq("{not_pct}", vars6, "%25foo")?
+    assert_expand_eq("{+list}", vars6, "red%25,%2Fgreen,blue%20")?
+    assert_expand_eq("{#list}", vars6, "#red%25,%2Fgreen,blue%20")?
+    assert_expand_eq("{list}", vars6, "red%2525,%252Fgreen,blue%20")?
+    assert_expand_eq("{+keys}", vars6, "key1,val1%2F,key2,val2%2F")?
+    assert_expand_eq("{#keys}", vars6, "#key1,val1%2F,key2,val2%2F")?
+    assert_expand_eq("{keys}", vars6, "key1,val1%252F,key2,val2%252F")?
+
+    // Additional Examples 7: Prefix Modifiers with Multibyte Characters (8 cases)
+    let vars7: Vars = Vars.new()
+        .set_str("var", "value")
+        .set_str("greek", "αβγδε")
+        .set_str("currency", "€uro")
+        .set_str("clef", "𝄞stave")
+    assert_expand_eq("{greek:1}", vars7, "%CE%B1")?
+    assert_expand_eq("{greek:2}", vars7, "%CE%B1%CE%B2")?
+    assert_expand_eq("{+greek:2}", vars7, "%CE%B1%CE%B2")?
+    assert_expand_eq("{greek:30}", vars7, "%CE%B1%CE%B2%CE%B3%CE%B4%CE%B5")?
+    assert_expand_eq("{currency:1}", vars7, "%E2%82%AC")?
+    assert_expand_eq("{?currency:1}", vars7, "?currency=%E2%82%AC")?
+    assert_expand_eq("{clef:1}", vars7, "%F0%9D%84%9E")?
+    assert_expand_eq("{var:9999}", vars7, "value")?
+
+    // Additional Examples 8: Literal Encoding (3 cases)
+    let vars8: Vars = Vars.new().set_str("var", "value")
+    assert_expand_eq("café/{var}", vars8, "caf%C3%A9/value")?
+    assert_expand_eq("x%20y/{var}", vars8, "x%20y/value")?
+    assert_expand_eq("x%20y{var}z%20w", vars8, "x%20yvaluez%20w")?
+}
+
+// ============================================================================
+// Part 2: negative-tests.json (36/36 cases)
+// ============================================================================
+
+test "negative-tests.json: all 36 official failure cases rejected" {
+    let vars: Vars = Vars.new()
+        .set_str("id", "thing")
+        .set_str("var", "value")
+        .set_str("hello", "Hello World!")
+        .set_str("with space", "fail")
+        .set_str(" leading_space", "Hi!")
+        .set_str("trailing_space ", "Bye!")
+        .set_str("empty", "")
+        .set_str("path", "/foo/bar")
+        .set_str("x", "1024")
+        .set_str("y", "768")
+        .set_list("list", ["red", "green", "blue"])
+        .set_assoc("keys", [("semi", ";"), ("dot", "."), ("comma", ",")])
+        .set_str("example", "red")
+        .set_str("searchTerms", "uri templates")
+        .set_str("~thing", "some-user")
+        .set_list("default-graph-uri", ["http://www.example/book/", "http://www.example/papers/"])
+        .set_str("query", "PREFIX dc: <http://purl.org/dc/elements/1.1/> SELECT ?book ?who WHERE { ?book dc:creator ?who }")
+
+    // 1..10
+    assert_expand_fails("{/id*", vars)
+    assert_expand_fails("/id*}", vars)
+    assert_expand_fails("{/?id}", vars)
+    assert_expand_fails("{var:prefix}", vars)
+    assert_expand_fails("{hello:2*}", vars)
+    assert_expand_fails("{??hello}", vars)
+    assert_expand_fails("{!hello}", vars)
+    assert_expand_fails("{with space}", vars)
+    assert_expand_fails("{ leading_space}", vars)
+    assert_expand_fails("{trailing_space }", vars)
+    // 11..20
+    assert_expand_fails("{=path}", vars)
+    assert_expand_fails(r"{$var}", vars)
+    assert_expand_fails("{|var*}", vars)
+    assert_expand_fails("{*keys?}", vars)
+    assert_expand_fails("{?empty=default,var}", vars)
+    assert_expand_fails("{var}{-prefix|/-/|var}", vars)
+    assert_expand_fails("?q={searchTerms}&amp;c={example:color?}", vars)
+    assert_expand_fails("x{?empty|foo=none}", vars)
+    assert_expand_fails("/h{#hello+}", vars)
+    assert_expand_fails("/h#{hello+}", vars)
+    // 21..23: prefix modifier applied to composite value (`keys` is Assoc) + invalid `1*`
+    assert_expand_fails("{keys:1}", vars)
+    assert_expand_fails("{+keys:1}", vars)
+    assert_expand_fails("{;keys:1*}", vars)
+    // 24..36
+    assert_expand_fails("?{-join|&|var,list}", vars)
+    assert_expand_fails("/people/{~thing}", vars)
+    assert_expand_fails("/{default-graph-uri}", vars)
+    assert_expand_fails("/sparql{?query,default-graph-uri}", vars)
+    assert_expand_fails("/sparql{?query){&default-graph-uri*}", vars)
+    assert_expand_fails("/resolution{?x, y}", vars)
+    assert_expand_fails("{var:0}", vars)
+    assert_expand_fails("{var:01}", vars)
+    assert_expand_fails("{var:10000}", vars)
+    assert_expand_fails("{var:}", vars)
+    assert_expand_fails("{x.}", vars)
+    assert_expand_fails("{x..y}", vars)
+    assert_expand_fails("{%2x}", vars)
+
+    // Verify exact `.PrefixOnComposite` diagnostic on `{keys:1}` and `{list:2}`
+    let r_assoc: Result<str, TemplateError> = try expand("{keys:1}", vars)
+    assert r_assoc == .Err(TemplateError.new(1u64, .PrefixOnComposite))
+    let r_list: Result<str, TemplateError> = try expand("{+list:2}", vars)
+    assert r_list == .Err(TemplateError.new(2u64, .PrefixOnComposite))
+}
+
+// ============================================================================
+// Part 3: Strict RFC 6570 §2.1 / §2.2 / §2.4 / Rollback / JSON edge cases
+// ============================================================================
+
+test "all 5 RFC 6570 reserved operators (= , ! @ |) fail with ReservedOperator" {
+    assert_parse_err_kind("{=var}", .ReservedOperator)
+    assert_parse_err_kind("{,var}", .ReservedOperator)
+    assert_parse_err_kind("{!var}", .ReservedOperator)
+    assert_parse_err_kind("{@var}", .ReservedOperator)
+    assert_parse_err_kind("{|var}", .ReservedOperator)
+}
+
+test "strict RFC 6570 §2.1 literal validation rejects forbidden ASCII, bad %XX, and non-ucschar" {
+    assert_parse_err_kind("hello world/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a<b/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a>b/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a\"b/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind(r"a\b/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a^b/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a`b/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a|b/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a\nb/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a\tb/{x}", .InvalidLiteralChar)
+    assert_parse_err_kind("a%2/{x}", .InvalidPercentEncoding)
+    assert_parse_err_kind("a%2g/{x}", .InvalidPercentEncoding)
+    assert_parse_err_kind("a%", .InvalidPercentEncoding)
+    assert_parse_err_kind("{}", .EmptyExpression)
+    assert_parse_err_kind("{+}", .EmptyVarName)
+    assert_parse_err_kind("{a,}", .EmptyVarName)
+    assert_parse_err_kind("{.}", .EmptyVarName)
+    assert_parse_err_kind("{..a}", .InvalidVarName)
+    assert_parse_err_kind("{x.}", .TrailingDotInVarName)
+    assert_parse_err_kind("{x..y}", .ConsecutiveDotInVarName)
+    assert_parse_err_kind("{var:0}", .InvalidPrefixModifier)
+    assert_parse_err_kind("{var:01}", .InvalidPrefixModifier)
+    assert_parse_err_kind("{var:10000}", .PrefixTooLarge)
+    assert_parse_err_kind("{var:2*}", .InvalidModifier)
+    assert_parse_err_kind("{var*:2}", .InvalidModifier)
+    assert_parse_err_kind("abc}", .UnmatchedCloseBrace)
+    assert_parse_err_kind("{abc", .UnclosedExpression)
+    // C1 control U+0085 and noncharacter U+FFFF rejected
+    assert_parse_err_kind("\u{0085}", .InvalidLiteralChar)
+    assert_parse_err_kind("\u{ffff}", .InvalidLiteralChar)
+    // Private-use iprivate U+E000 and ucschar U+1D11E accepted and percent-encoded
+    let vars: Vars = Vars.new().set_str("x", "1")
+    assert_expand_eq("\u{e000}/{x}", vars, "%EE%80%80/1")?
+    assert_expand_eq("𝄞/{x}", vars, "%F0%9D%84%9E/1")?
+}
+
+test "empty values inside assoc and list obey exact ifemp semantics across ; ? & and unnamed ops" {
+    let vars: Vars = Vars.new()
+        .set_assoc("k", [("a", ""), ("b", "2")])
+        .set_assoc("ek", [("", "")])
+        .set_list("el", [""])
+    assert_expand_eq("{;k*}", vars, ";a;b=2")?
+    assert_expand_eq("{?k*}", vars, "?a=&b=2")?
+    assert_expand_eq("{&k*}", vars, "&a=&b=2")?
+    assert_expand_eq("{k*}", vars, "a=,b=2")?
+    assert_expand_eq("{/k*}", vars, "/a=/b=2")?
+    assert_expand_eq("{;ek*}", vars, ";")?
+    assert_expand_eq("{?ek*}", vars, "?=")?
+    assert_expand_eq("{;el*}", vars, ";el")?
+    assert_expand_eq("{?el*}", vars, "?el=")?
+    assert_expand_eq("{/el*}", vars, "/")?
+    assert_expand_eq("{/el}", vars, "/")?
+    // Prefix truncating right in the middle of `%2F` in reserved mode encodes lone `%` as `%25`
+    let vp: Vars = Vars.new().set_str("id", "admin%2F")
+    assert_expand_eq("{+id:6}", vp, "admin%25")?
+}
+
+test "expand_into and expand_into_builder roll back atomically on PrefixOnComposite error" {
+    let vars: Vars = Vars.new()
+        .set_str("a", "hello")
+        .set_list("list", ["x", "y"])
+    let t: Template = Template.parse("/{a}/{list:2}")?
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("prefix:")
+    let r1: Result<(), TemplateError> = try t.expand_into(vars, mut buf)
+    assert r1 == .Err(TemplateError.new(6u64, .PrefixOnComposite))
+    assert buf.to_str()? == "prefix:"
+
+    let bld: std.text.Builder = std.text.Builder.from_str("prefix:")
+    let r2: Result<(), TemplateError> = try t.expand_into_builder(vars, mut bld)
+    assert r2 == .Err(TemplateError.new(6u64, .PrefixOnComposite))
+    assert bld.finish() == "prefix:"
+}
+
+test "Vars.from_json handles types, null filtering, errors, and TemplateError.format" {
+    let v: Vars = Vars.from_json(r#"{"s":"ok","n":42,"f":-3.5,"b":true,"bf":false,"u":null,"arr":["a",null,7,true],"obj":{"k1":"v1","skip":null,"k2":9}}"#)?
+    assert v.get_str("s") == .Some("ok")
+    assert v.get_str("n") == .Some("42")
+    assert v.get_str("f") == .Some("-3.5")
+    assert v.get_str("b") == .Some("true")
+    assert v.get_str("bf") == .Some("false")
+    assert v.get_cloned("u") == .Some(.Undefined)
+    assert v.get_cloned("arr") == .Some(.List(["a", "7", "true"]))
+    assert v.get_cloned("obj") == .Some(.Assoc([("k1", "v1"), ("k2", "9")]))
+
+    let bad_json: Result<Vars, TemplateError> = try Vars.from_json("{broken")
+    assert bad_json is .Err(TemplateError { kind: .InvalidJson, .. })
+    let not_obj: Result<Vars, TemplateError> = try Vars.from_json("[1,2,3]")
+    assert not_obj == .Err(TemplateError.new(0u64, .JsonExpectedObject))
+    let nested_arr: Result<Vars, TemplateError> = try Vars.from_json(r#"{"a":[[1]]}"#)
+    assert nested_arr == .Err(TemplateError.new(0u64, .JsonNestedComposite))
+    let nested_obj: Result<Vars, TemplateError> = try Vars.from_json(r#"{"a":{"b":{"c":1}}}"#)
+    assert nested_obj == .Err(TemplateError.new(0u64, .JsonNestedComposite))
+
+    // Smoke-test TemplateError.format produces non-empty messages with byte offset
+    let msg: str = TemplateError.new(7u64, .ReservedOperator).format()
+    assert msg.contains("7") && msg.contains("reserved")
+}

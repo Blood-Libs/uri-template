@@ -1,0 +1,235 @@
+/// RFC 6570 §3 URI Template expansion engine writing directly into pre-allocated
+/// `std.bytes.Bytes` or `std.text.Builder` sinks with zero intermediate string copies.
+namespace uri_template
+
+/// Emit the prefix (`first`) on the first defined variable of an expression, or `sep` thereafter.
+@inline
+priv fn push_expr_delim(mut out: std.bytes.Bytes, op: Operator, mut emitted_any: bool) {
+    if !emitted_any {
+        let fb: u8 = op.first_byte()
+        if fb != 0u8 {
+            out.push_byte(fb)
+        }
+        emitted_any = true
+    } else {
+        out.push_byte(op.sep_byte())
+    }
+}
+
+/// Expand a single `Part.Expression` directly into `out` per RFC 6570 §3.2.1 & Appendix A.
+priv fn expand_expression_into(
+    op: Operator,
+    specs: [VarSpec],
+    vars: Vars,
+    mut out: std.bytes.Bytes,
+) fails { TemplateError } {
+    let named: bool = op.is_named()
+    let eq_if_empty: bool = op.eq_if_empty()
+    let allow_reserved: bool = op.allow_reserved()
+    let sep: u8 = op.sep_byte()
+    let emitted_any: bool = false
+
+    for i in 0u64..specs.len {
+        let spec: view VarSpec = specs[i]
+        let found: Option<view Value> = vars.get(spec.name)
+        let .Some(val) = found else { continue }
+        if !val.is_defined() {
+            continue
+        }
+
+        match val {
+            .Undefined => continue,
+
+            .String(s) => {
+                push_expr_delim(mut out, op, mut emitted_any)
+                if named {
+                    out.push_str(spec.name)
+                    if s.is_empty() {
+                        if eq_if_empty {
+                            out.push_byte(61u8) // '='
+                        }
+                        continue
+                    }
+                    out.push_byte(61u8) // '='
+                }
+                let limit: u64 = match spec.modifier {
+                    .Prefix(max_chars) => truncate_prefix_utf8_len(s, max_chars.to_u64()),
+                    .None | .Explode => s.len(),
+                }
+                encode_value_into(mut out, s, limit, allow_reserved)
+            },
+
+            .List(items) => {
+                // RFC 6570 §2.4.1: prefix modifiers are not applicable to composite values.
+                if spec.modifier is .Prefix(_) {
+                    fail TemplateError.new(spec.byte_offset, .PrefixOnComposite)
+                }
+                push_expr_delim(mut out, op, mut emitted_any)
+                if spec.modifier is .Explode {
+                    for j in 0u64..items.len() {
+                        if j > 0u64 {
+                            out.push_byte(sep)
+                        }
+                        let item: view str = items[j]
+                        if named {
+                            out.push_str(spec.name)
+                            if item.is_empty() {
+                                if eq_if_empty {
+                                    out.push_byte(61u8)
+                                }
+                                continue
+                            }
+                            out.push_byte(61u8)
+                        }
+                        encode_value_into(mut out, item, item.len(), allow_reserved)
+                    }
+                } else {
+                    if named {
+                        out.push_str(spec.name)
+                        out.push_byte(61u8)
+                    }
+                    for j in 0u64..items.len() {
+                        if j > 0u64 {
+                            out.push_byte(44u8) // ','
+                        }
+                        let item: view str = items[j]
+                        encode_value_into(mut out, item, item.len(), allow_reserved)
+                    }
+                }
+            },
+
+            .Assoc(pairs) => {
+                // RFC 6570 §2.4.1: prefix modifiers are not applicable to composite values.
+                if spec.modifier is .Prefix(_) {
+                    fail TemplateError.new(spec.byte_offset, .PrefixOnComposite)
+                }
+                push_expr_delim(mut out, op, mut emitted_any)
+                if spec.modifier is .Explode {
+                    for j in 0u64..pairs.len() {
+                        if j > 0u64 {
+                            out.push_byte(sep)
+                        }
+                        let pair: view (str, str) = pairs[j]
+                        let k: view str = pair.0
+                        let pv: view str = pair.1
+                        encode_value_into(mut out, k, k.len(), allow_reserved)
+                        if named {
+                            if pv.is_empty() {
+                                if eq_if_empty {
+                                    out.push_byte(61u8)
+                                }
+                                continue
+                            }
+                            out.push_byte(61u8)
+                            encode_value_into(mut out, pv, pv.len(), allow_reserved)
+                        } else {
+                            out.push_byte(61u8)
+                            encode_value_into(mut out, pv, pv.len(), allow_reserved)
+                        }
+                    }
+                } else {
+                    if named {
+                        out.push_str(spec.name)
+                        out.push_byte(61u8)
+                    }
+                    for j in 0u64..pairs.len() {
+                        if j > 0u64 {
+                            out.push_byte(44u8) // ','
+                        }
+                        let pair: view (str, str) = pairs[j]
+                        let k: view str = pair.0
+                        let pv: view str = pair.1
+                        encode_value_into(mut out, k, k.len(), allow_reserved)
+                        out.push_byte(44u8) // ','
+                        encode_value_into(mut out, pv, pv.len(), allow_reserved)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Core template expansion writing directly into `std.bytes.Bytes`.
+priv fn expand_template_bytes(
+    t: Template,
+    vars: Vars,
+    mut out: std.bytes.Bytes,
+) fails { TemplateError } {
+    out.reserve(t.source.len())
+    let parts: [Part] = t.parts.view_of()
+    for i in 0u64..parts.len {
+        match parts[i] {
+            .Literal { text } => encode_literal_into(mut out, text),
+            .Expression { op, vars: specs, .. } => {
+                expand_expression_into(op, specs.view_of(), vars, mut out)?
+            },
+        }
+    }
+}
+
+/// Expand `t` with `vars` directly into a caller-owned `std.bytes.Bytes` buffer.
+/// On expansion error (e.g. `.PrefixOnComposite`), `out` is rolled back to its original length.
+pub fn Template.expand_into(
+    t: Template,
+    vars: Vars,
+    mut out: std.bytes.Bytes,
+) fails { TemplateError } {
+    let saved: u64 = out.len()
+    try {
+        expand_template_bytes(t, vars, mut out)?
+    } catch {
+        e => {
+            out.truncate(saved)
+            fail e
+        },
+    }
+}
+
+/// Expand `t` with `vars` directly into a caller-owned `std.text.Builder` buffer with zero
+/// intermediate copies (reuses `out`'s backing allocation directly). On expansion error, `out`
+/// is rolled back to its original length.
+pub fn Template.expand_into_builder(
+    t: Template,
+    vars: Vars,
+    mut out: std.text.Builder,
+) fails { TemplateError } {
+    let taken: std.text.Builder = std.mem.take<std.text.Builder>(mut out)
+    let buf: std.bytes.Bytes = taken.into_bytes()
+    let saved: u64 = buf.len()
+    try {
+        expand_template_bytes(t, vars, mut buf)?
+    } catch {
+        e => {
+            buf.truncate(saved)
+            out = try { std.text.Builder.from_bytes(move buf)? } catch { std.Malformed { at } => fail TemplateError.new(at, .InvalidUtf8) }
+            fail e
+        },
+    }
+    out = try { std.text.Builder.from_bytes(move buf)? } catch { std.Malformed { at } => fail TemplateError.new(at, .InvalidUtf8) }
+}
+
+/// Expand `t` with `vars` into an owned `str` using a single pre-allocated buffer transferred
+/// zero-copy into the returned `str`.
+pub fn Template.expand(t: Template, vars: Vars) -> str fails { TemplateError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(t.source.len())
+    expand_template_bytes(t, vars, mut out)?
+    try { out.into_str()? } catch { std.Malformed { at } => fail TemplateError.new(at, .InvalidUtf8) }
+}
+
+/// Parse and expand `template` in one call.
+pub fn expand(template: str, vars: Vars) -> str fails { TemplateError } {
+    let t: Template = Template.parse(template)?
+    t.expand(vars)?
+}
+
+/// Parse and expand `template` directly into a pre-allocated `std.bytes.Bytes` buffer.
+pub fn expand_into(template: str, vars: Vars, mut out: std.bytes.Bytes) fails { TemplateError } {
+    let t: Template = Template.parse(template)?
+    t.expand_into(vars, mut out)?
+}
+
+/// Parse and expand `template` directly into a pre-allocated `std.text.Builder` buffer.
+pub fn expand_into_builder(template: str, vars: Vars, mut out: std.text.Builder) fails { TemplateError } {
+    let t: Template = Template.parse(template)?
+    t.expand_into_builder(vars, mut out)?
+}

@@ -1,0 +1,84 @@
+/// Structured, zero-allocation diagnostic errors for RFC 6570 URI Template parsing,
+/// validation, expansion, and JSON variable decoding.
+namespace uri_template
+
+/// Classification of RFC 6570 syntax, expansion, and variable decoding failures.
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// An expression opened with `'{'` reached end-of-input before a matching `'}'`.
+    UnclosedExpression,
+    /// A stray `'}'` appeared outside an expression.
+    UnmatchedCloseBrace,
+    /// An expression `"{}"` contained no operator or variable list.
+    EmptyExpression,
+    /// An RFC 6570 §2.2 reserved operator (`=`, `,`, `!`, `@`, `|`) was used.
+    ReservedOperator,
+    /// A literal character violates RFC 6570 §2.1 (disallowed ASCII or non-ucschar/iprivate scalar).
+    InvalidLiteralChar,
+    /// A `'%'` was not followed by two hexadecimal digits (`%HEXDIG HEXDIG`).
+    InvalidPercentEncoding,
+    /// Input bytes contained an ill-formed UTF-8 sequence.
+    InvalidUtf8,
+    /// A variable list entry had an empty variable name (e.g., `"{+}"`, `"{a,}"`, `"{,a}"`).
+    EmptyVarName,
+    /// A variable name contained a character outside `ALPHA / DIGIT / "_" / "." / pct-encoded`.
+    InvalidVarName,
+    /// A variable name ended with `'.'` (violates `varchar *( ["."] varchar )`).
+    TrailingDotInVarName,
+    /// A variable name contained consecutive dots `".."` (violates `varchar *( ["."] varchar )`).
+    ConsecutiveDotInVarName,
+    /// A prefix modifier `":..."` was empty, had a leading zero (`:0`, `:01`), or had non-digits.
+    InvalidPrefixModifier,
+    /// A prefix modifier exceeded RFC 6570 §2.4.1 maximum length (`9999`).
+    PrefixTooLarge,
+    /// A modifier was malformed or combined incompatible modifiers (e.g., `":2*"`, `"**:2"`).
+    InvalidModifier,
+    /// RFC 6570 §2.4.1 forbids applying a prefix modifier (`:max-length`) to a composite (`List`/`Assoc`) value.
+    PrefixOnComposite,
+    /// Input JSON text could not be decoded per RFC 8259.
+    InvalidJson,
+    /// Top-level JSON document for `Vars.from_json` was not a JSON object.
+    JsonExpectedObject,
+    /// A JSON array or object value inside `Vars.from_json` contained a nested array or object.
+    JsonNestedComposite,
+}
+
+/// Zero-allocation error value pinpointing the exact 0-based byte offset and failure kind.
+@derive(Copy, Eq, Show)
+pub struct TemplateError {
+    /// 0-based byte offset in the input template (or JSON text) where the failure was detected.
+    pub byte_offset: u64,
+    /// Structured error classification.
+    pub kind: ErrorKind,
+}
+
+/// Construct a `TemplateError` at `byte_offset` with `kind`.
+@inline
+pub fn TemplateError.new(byte_offset: u64, kind: ErrorKind) -> TemplateError {
+    TemplateError { byte_offset, kind }
+}
+
+/// Format a `TemplateError` as a concise human-readable diagnostic message.
+pub fn TemplateError.format(e: TemplateError) -> str {
+    let at: u64 = e.byte_offset
+    match e.kind {
+        .UnclosedExpression => "unclosed template expression '{' at byte ${at}",
+        .UnmatchedCloseBrace => "unmatched closing brace '}' at byte ${at}",
+        .EmptyExpression => "empty template expression '{}' at byte ${at}",
+        .ReservedOperator => "reserved RFC 6570 operator is not permitted at byte ${at}",
+        .InvalidLiteralChar => "disallowed literal character at byte ${at}",
+        .InvalidPercentEncoding => "malformed percent-encoding triplet at byte ${at}",
+        .InvalidUtf8 => "invalid UTF-8 byte sequence at byte ${at}",
+        .EmptyVarName => "empty variable name in expression at byte ${at}",
+        .InvalidVarName => "invalid character in variable name at byte ${at}",
+        .TrailingDotInVarName => "trailing '.' in variable name at byte ${at}",
+        .ConsecutiveDotInVarName => "consecutive '..' in variable name at byte ${at}",
+        .InvalidPrefixModifier => "invalid prefix length modifier (expected 1..=9999 without leading zero) at byte ${at}",
+        .PrefixTooLarge => "prefix length modifier exceeds RFC 6570 maximum (9999) at byte ${at}",
+        .InvalidModifier => "invalid or conflicting variable modifier at byte ${at}",
+        .PrefixOnComposite => "prefix modifier cannot be applied to a composite list or associative value (expression at byte ${at})",
+        .InvalidJson => "invalid JSON syntax at byte ${at}",
+        .JsonExpectedObject => "expected top-level JSON object for template variables at byte ${at}",
+        .JsonNestedComposite => "nested composite JSON values are not supported by RFC 6570 variables at byte ${at}",
+    }
+}

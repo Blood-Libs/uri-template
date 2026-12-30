@@ -1,0 +1,327 @@
+/// RFC 6570 variable values (`Value`) and HashDoS-resistant variable bindings (`Vars`)
+/// backed by `std.SecureMap`, with fluent builder methods and a `Vars.from_json` bridge.
+namespace uri_template
+
+/// Deterministic default SipHash-1-3 key for pure `caps: []` operation.
+/// Callers with host entropy may supply a per-process random key via `Vars.with_key`.
+@inline
+priv fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([
+        0x55u8, 0x52u8, 0x49u8, 0x54u8, 0x5fu8, 0x52u8, 0x46u8, 0x43u8,
+        0x36u8, 0x35u8, 0x37u8, 0x30u8, 0x5fu8, 0x53u8, 0x49u8, 0x50u8,
+    ])
+}
+
+/// An RFC 6570 §2.3 variable value: undefined, scalar string, ordered list, or associative array.
+@derive(Eq, Show)
+pub enum Value {
+    /// Explicitly undefined variable (ignored during expansion, identical to absence).
+    Undefined,
+    /// Single string value (including empty string `""`, which IS defined per RFC 6570 §2.3).
+    String(str),
+    /// Ordered list of string values (empty list is treated as undefined per RFC 6570 §2.3).
+    List(Vec<str>),
+    /// Ordered associative array of `(key, value)` pairs (empty assoc is treated as undefined per RFC 6570 §2.3).
+    Assoc(Vec<(str, str)>),
+}
+
+/// Whether `v` is defined according to RFC 6570 §2.3:
+/// - `Undefined`: false
+/// - `String(_)`: true (even for `""`)
+/// - `List(xs)`: true iff `xs` is non-empty
+/// - `Assoc(ps)`: true iff `ps` is non-empty
+@inline
+pub fn Value.is_defined(v: Value) -> bool {
+    match v {
+        .Undefined => false,
+        .String(_) => true,
+        .List(items) => !items.is_empty(),
+        .Assoc(pairs) => !pairs.is_empty(),
+    }
+}
+
+/// True iff `v` is a non-empty composite value (`List` or `Assoc`).
+@inline
+pub fn Value.is_composite(v: Value) -> bool {
+    match v {
+        .List(items) => !items.is_empty(),
+        .Assoc(pairs) => !pairs.is_empty(),
+        .Undefined | .String(_) => false,
+    }
+}
+
+/// HashDoS-resistant variable environment mapping RFC 6570 variable names to `Value`s.
+pub struct Vars {
+    priv map: std.SecureMap<str, Value>,
+}
+
+impl std.Default for Vars {
+    @inline
+    fn default() -> Self {
+        Vars.new()
+    }
+}
+
+impl std.Eq for Vars {
+    fn eq(a: Self, b: Self) -> bool {
+        if a.map.len() != b.map.len() {
+            return false
+        }
+        let keys: [str] = a.map.keys_view()
+        let vals: [Value] = a.map.values_view()
+        for i in 0u64..keys.len {
+            let other: Option<view Value> = b.map.get_view_str(keys[i])
+            match other {
+                .None => return false,
+                .Some(ov) => if vals[i] != ov { return false },
+            }
+        }
+        true
+    }
+}
+
+impl std.Show for Vars {
+    fn show(x: Self, mut s: str) {
+        s.push("Vars{")
+        let keys: [str] = x.map.keys_view()
+        let vals: [Value] = x.map.values_view()
+        for i in 0u64..keys.len {
+            if i > 0u64 {
+                s.push(", ")
+            }
+            s.push(keys[i])
+            s.push(": ")
+            std.Show.show(vals[i], mut s)
+        }
+        s.push("}")
+    }
+}
+
+/// Construct an empty `Vars` map using the deterministic built-in `SipKey`.
+@inline
+pub fn Vars.new() -> Vars {
+    Vars { map: std.SecureMap.with_key<str, Value>(default_sip_key()) }
+}
+
+/// Construct an empty `Vars` map pre-allocated for at least `cap` variables.
+@inline
+pub fn Vars.with_capacity(cap: u64) -> Vars {
+    Vars { map: std.SecureMap.with_key_and_capacity<str, Value>(default_sip_key(), cap) }
+}
+
+/// Construct an empty `Vars` map keyed with a caller-supplied `SipKey`.
+@inline
+pub fn Vars.with_key(key: std.crypto.SipKey) -> Vars {
+    Vars { map: std.SecureMap.with_key<str, Value>(key) }
+}
+
+/// Number of entries currently stored in `v` (including explicit `Value.Undefined` entries).
+@inline
+pub fn Vars.len(v: Vars) -> u64 {
+    v.map.len()
+}
+
+/// True iff `v` holds zero entries.
+@inline
+pub fn Vars.is_empty(v: Vars) -> bool {
+    v.map.is_empty()
+}
+
+/// Whether `name` is present in `v`.
+@inline
+pub fn Vars.contains(v: Vars, name: str) -> bool {
+    v.map.contains_str(name)
+}
+
+/// Borrow the `Value` bound to `name` with zero copies, or `.None` if absent.
+@inline
+pub fn Vars.get(v: Vars, name: str) -> Option<view Value> {
+    v.map.get_view_str(name)
+}
+
+/// Return a cloned `Value` bound to `name`, or `.None` if absent.
+@inline
+pub fn Vars.get_cloned(v: Vars, name: str) -> Option<Value> {
+    v.map.get_cloned_str(name)
+}
+
+/// Borrow the string value bound to `name` if it is `Value.String`, else `.None`.
+@inline
+pub fn Vars.get_str(v: Vars, name: str) -> Option<view str> {
+    let .Some(val) = v.map.get_view_str(name) else { return .None }
+    match val {
+        .String(s) => .Some(s),
+        _ => .None,
+    }
+}
+
+/// Borrow the list elements bound to `name` if it is `Value.List`, else `.None`.
+@inline
+pub fn Vars.get_list(v: Vars, name: str) -> Option<[str]> {
+    let .Some(val) = v.map.get_view_str(name) else { return .None }
+    match val {
+        .List(items) => .Some(items.view_of()),
+        _ => .None,
+    }
+}
+
+/// Borrow the associative pairs bound to `name` if it is `Value.Assoc`, else `.None`.
+@inline
+pub fn Vars.get_assoc(v: Vars, name: str) -> Option<[(str, str)]> {
+    let .Some(val) = v.map.get_view_str(name) else { return .None }
+    match val {
+        .Assoc(pairs) => .Some(pairs.view_of()),
+        _ => .None,
+    }
+}
+
+/// Return all stored variable names as a `Vec<str>`.
+@inline
+pub fn Vars.keys(v: Vars) -> Vec<str> {
+    v.map.keys()
+}
+
+/// Insert or overwrite `name` with `val` in place.
+@inline
+pub fn Vars.insert(mut v: Vars, name: str, move val: Value) {
+    v.map.insert(name.clone(), move val)
+}
+
+/// Insert or overwrite `name` with `Value.String(val)` in place.
+@inline
+pub fn Vars.insert_str(mut v: Vars, name: str, val: str) {
+    v.map.insert(name.clone(), .String(val.clone()))
+}
+
+/// Insert or overwrite `name` with `Value.List(items)` in place.
+@inline
+pub fn Vars.insert_list(mut v: Vars, name: str, move items: Vec<str>) {
+    v.map.insert(name.clone(), .List(move items))
+}
+
+/// Insert or overwrite `name` with `Value.Assoc(pairs)` in place.
+@inline
+pub fn Vars.insert_assoc(mut v: Vars, name: str, move pairs: Vec<(str, str)>) {
+    v.map.insert(name.clone(), .Assoc(move pairs))
+}
+
+/// Insert or overwrite `name` with `Value.Undefined` in place.
+@inline
+pub fn Vars.insert_undefined(mut v: Vars, name: str) {
+    v.map.insert(name.clone(), .Undefined)
+}
+
+/// Remove `name` from `v`, returning its previous `Value` if present.
+@inline
+pub fn Vars.remove(mut v: Vars, name: str) -> Option<Value> {
+    v.map.remove(name)
+}
+
+/// Remove all entries from `v`, retaining allocated table capacity for reuse.
+@inline
+pub fn Vars.clear(mut v: Vars) {
+    v.map.clear()
+}
+
+/// Fluent builder: bind `name` to `val` and return `v`.
+@inline
+pub fn Vars.set(move v: Vars, name: str, move val: Value) -> Vars {
+    v.map.insert(name.clone(), move val)
+    v
+}
+
+/// Fluent builder: bind `name` to `Value.String(val)` and return `v`.
+@inline
+pub fn Vars.set_str(move v: Vars, name: str, val: str) -> Vars {
+    v.map.insert(name.clone(), .String(val.clone()))
+    v
+}
+
+/// Fluent builder: bind `name` to `Value.List(items)` and return `v`.
+@inline
+pub fn Vars.set_list(move v: Vars, name: str, move items: Vec<str>) -> Vars {
+    v.map.insert(name.clone(), .List(move items))
+    v
+}
+
+/// Fluent builder: bind `name` to `Value.Assoc(pairs)` and return `v`.
+@inline
+pub fn Vars.set_assoc(move v: Vars, name: str, move pairs: Vec<(str, str)>) -> Vars {
+    v.map.insert(name.clone(), .Assoc(move pairs))
+    v
+}
+
+/// Fluent builder: bind `name` to `Value.Undefined` and return `v`.
+@inline
+pub fn Vars.set_undefined(move v: Vars, name: str) -> Vars {
+    v.map.insert(name.clone(), .Undefined)
+    v
+}
+
+/// Convert a scalar JSON value (`Str`, `Number`, `Bool`) to a string; returns `.None` for `Null`
+/// and fails `.JsonNestedComposite` for nested `List` or `Object`.
+priv fn json_scalar_to_opt_str(val: std.json.Value) -> Option<str> fails { TemplateError } {
+    match val {
+        .Null => .None,
+        .Str { value } => .Some(value.clone()),
+        .Number { value } => .Some(value.text.clone()),
+        .Bool { value } => .Some(if value { "true" } else { "false" }),
+        .List { .. } | .Object { .. } => fail TemplateError.new(0u64, .JsonNestedComposite),
+    }
+}
+
+/// Decode a `std.json.Value` (must be `Value.Object`) into `Vars` following the RFC 6570
+/// `uritemplate-test` JSON convention:
+/// - `null` -> `Value.Undefined`
+/// - string / number / boolean -> `Value.String` (preserving exact JSON number text)
+/// - array -> `Value.List` (`null` elements skipped per RFC 6570 §2.3)
+/// - object -> `Value.Assoc` (insertion order preserved; `null` values skipped per RFC 6570 §2.3)
+pub fn Vars.from_json_value(root: std.json.Value) -> Vars fails { TemplateError } {
+    match root {
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let out: Vars = Vars.with_capacity(n)
+            for i in 0u64..n {
+                let k: str = keys.get(i).clone()
+                let jv: view std.json.Value = values.get(i)
+                match jv {
+                    .Null => out.map.insert(move k, .Undefined),
+                    .Str { value } => out.map.insert(move k, .String(value.clone())),
+                    .Number { value } => out.map.insert(move k, .String(value.text.clone())),
+                    .Bool { value } => out.map.insert(move k, .String(if value { "true" } else { "false" })),
+                    .List { items } => {
+                        let list: Vec<str> = Vec.with_capacity<str>(items.len())
+                        for j in 0u64..items.len() {
+                            if json_scalar_to_opt_str(items.get(j))? is .Some(s) {
+                                list.push(move s)
+                            }
+                        }
+                        out.map.insert(move k, .List(move list))
+                    },
+                    .Object { keys: ok, values: ov } => {
+                        let m: u64 = std.num.min<u64>(ok.len(), ov.len())
+                        let pairs: Vec<(str, str)> = Vec.with_capacity<(str, str)>(m)
+                        for j in 0u64..m {
+                            if json_scalar_to_opt_str(ov.get(j))? is .Some(sv) {
+                                pairs.push((ok.get(j).clone(), move sv))
+                            }
+                        }
+                        out.map.insert(move k, .Assoc(move pairs))
+                    },
+                }
+            }
+            out
+        },
+        _ => fail TemplateError.new(0u64, .JsonExpectedObject),
+    }
+}
+
+/// Parse a JSON object string into `Vars` (strings, numbers, booleans, arrays, flat objects, and `null`).
+pub fn Vars.from_json(json_str: str) -> Vars fails { TemplateError } {
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(json_str)?
+    } catch {
+        std.json.Bad { at, .. } => fail TemplateError.new(at, .InvalidJson),
+    }
+    Vars.from_json_value(parsed)?
+}

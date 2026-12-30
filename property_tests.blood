@@ -1,0 +1,182 @@
+/// Property-based and fuzz tests powered by `std.Tape`:
+/// - Trap-free fuzzing of `validate_bytes`, `Template.parse`, `Template.expand`, `Template.extract`, and `pct_decode`
+/// - Exact agreement between zero-alloc `validate` / `template_level` and `Template.parse`
+/// - Lossless expand -> extract -> expand roundtrips across ASCII and multibyte UTF-8 inputs
+/// - Unicode scalar boundary preservation for Level-4 prefix truncation (`:N`)
+namespace uri_template
+
+/// Draw an arbitrary byte vector of length `0..=max_len`.
+priv fn draw_raw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+/// Draw a grammar-biased template candidate string to stress parser edge cases and error offsets.
+priv fn draw_template_candidate(mut t: std.Tape, max_len: u64) -> str {
+    let alphabet: view str = "ab01_./?&#;+=,!@|:*%,{} ~<>\"\\^`é€𝄞"
+    let chars: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    let ab: [u8] = alphabet
+    while i < ab.len {
+        let step: u64 = std.text.scalar_len(ab[i])
+        chars.push(alphabet[i..i + step].clone())
+        i += step
+    }
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: std.text.Builder = std.text.Builder.with_capacity(n * 2u64)
+    for _ in 0u64..n {
+        let idx: u64 = t.pick(chars.len())
+        out.push_str(chars[idx])
+    }
+    out.finish()
+}
+
+/// Draw a random UTF-8 string mixing ASCII, reserved punctuation, spaces, and 2/3/4-byte Unicode scalars.
+priv fn draw_utf8_value(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let pool: [str; 16] = [
+        "a", "Z", "0", "-", "_", "~", " ", "/", "?", "&", "=", "%", "é", "α", "€", "𝄞",
+    ]
+    let span: u64 = max_len - min_len + 1u64
+    let n: u64 = min_len + t.pick(span)
+    let out: std.text.Builder = std.text.Builder.with_capacity(n * 3u64)
+    for _ in 0u64..n {
+        out.push_str(pool[t.pick(16u64)])
+    }
+    out.finish()
+}
+
+/// Draw a random UTF-8 string without '%' (so reserved-mode expand -> pct_decode roundtrips losslessly).
+priv fn draw_reserved_safe_value(mut t: std.Tape, min_len: u64, max_len: u64) -> str {
+    let pool: [str; 12] = [
+        "a", "b", "9", "/", "-", "_", ".", " ", "!", "é", "€", "𝄞",
+    ]
+    let span: u64 = max_len - min_len + 1u64
+    let n: u64 = min_len + t.pick(span)
+    let out: std.text.Builder = std.text.Builder.with_capacity(n * 3u64)
+    for _ in 0u64..n {
+        out.push_str(pool[t.pick(12u64)])
+    }
+    out.finish()
+}
+
+test "property: arbitrary raw bytes never trap on validate_bytes, pct_decode, or extract" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let tmpl: Template = Template.parse("/api/{id}{/a,b}{?q,page}{#sec}")?
+    for _ in 0u64..28u64 {
+        let raw: Vec<u8> = draw_raw_bytes(mut t, 64u64)
+        let slice: [u8] = raw.view_of()
+        let rv: Result<(), TemplateError> = try validate_bytes(slice)
+        assert rv.is_ok() || rv.is_err()
+
+        let dec: Option<str> = pct_decode_bytes(slice)
+        assert dec.is_some() || dec.is_none()
+
+        if std.bytes.is_valid_utf8(slice) {
+            let s: str = std.text.from_utf8_slice(slice)?
+            let rp: Result<Template, TemplateError> = try Template.parse(s)
+            assert rv.is_ok() == rp.is_ok()
+            let ex: Option<Vars> = tmpl.extract(s)
+            assert ex.is_some() || ex.is_none()
+        }
+    }
+}
+
+test "property: zero-alloc validate and template_level agree 100% with Template.parse on mutated inputs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..32u64 {
+        let cand: str = draw_template_candidate(mut t, 24u64)
+        let rl: Result<u8, TemplateError> = try template_level(cand)
+        let rp: Result<Template, TemplateError> = try Template.parse(cand)
+        match (rl, rp) {
+            (.Ok(lvl), .Ok(parsed)) => {
+                assert lvl == parsed.level()
+                assert lvl >= 1u8 && lvl <= 4u8
+                // Expanding a valid template with empty Vars must never fail or trap.
+                let out: str = parsed.expand(Vars.new())?
+                assert out.len() <= cand.len() * 3u64
+            },
+            (.Err(el), .Err(ep)) => {
+                assert el == ep
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "property: expand -> extract roundtrips arbitrary UTF-8 values across simple, path, query, param, label, reserved, and fragment" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let t_simple: Template = Template.parse("/users/{id}/items/{slug}")?
+    let t_path: Template = Template.parse("{/a,b,c}")?
+    let t_query: Template = Template.parse("/search{?q,lang,page}")?
+    let t_semi: Template = Template.parse("/matrix{;a,b}")?
+    let t_res: Template = Template.parse("/files/{+path}/view{#frag}")?
+
+    for _ in 0u64..16u64 {
+        let s1: str = draw_utf8_value(mut t, 1u64, 12u64)
+        let s2: str = draw_utf8_value(mut t, 1u64, 12u64)
+        let s3: str = draw_utf8_value(mut t, 0u64, 10u64)
+
+        // 1. Simple {id} / {slug}
+        let v_simple: Vars = Vars.new().set_str("id", s1).set_str("slug", s2)
+        let u_simple: str = t_simple.expand(v_simple)?
+        let .Some(e_simple) = t_simple.extract(u_simple) else { assert false; return () }
+        assert e_simple.get_str("id") == .Some(s1)
+        assert e_simple.get_str("slug") == .Some(s2)
+        assert t_simple.expand(e_simple)? == u_simple
+
+        // 2. PathSegment {/a,b,c}
+        let v_path: Vars = Vars.new().set_str("a", s1).set_str("b", s2).set_str("c", s3)
+        let u_path: str = t_path.expand(v_path)?
+        let .Some(e_path) = t_path.extract(u_path) else { assert false; return () }
+        assert e_path.get_str("a") == .Some(s1)
+        assert e_path.get_str("b") == .Some(s2)
+        assert e_path.get_str("c") == .Some(s3)
+        assert t_path.expand(e_path)? == u_path
+
+        // 3. Query {?q,lang,page}
+        let v_query: Vars = Vars.new().set_str("q", s1).set_str("lang", s2).set_str("page", s3)
+        let u_query: str = t_query.expand(v_query)?
+        let .Some(e_query) = t_query.extract(u_query) else { assert false; return () }
+        assert e_query.get_str("q") == .Some(s1)
+        assert e_query.get_str("lang") == .Some(s2)
+        assert e_query.get_str("page") == .Some(s3)
+        assert t_query.expand(e_query)? == u_query
+
+        // 4. PathParam {;a,b}
+        let v_semi: Vars = Vars.new().set_str("a", s1).set_str("b", s3)
+        let u_semi: str = t_semi.expand(v_semi)?
+        let .Some(e_semi) = t_semi.extract(u_semi) else { assert false; return () }
+        assert e_semi.get_str("a") == .Some(s1)
+        assert e_semi.get_str("b") == .Some(s3)
+        assert t_semi.expand(e_semi)? == u_semi
+
+        // 5. Reserved + Fragment /files/{+path}/view{#frag}
+        let p_res: str = draw_reserved_safe_value(mut t, 1u64, 12u64)
+        let f_res: str = draw_reserved_safe_value(mut t, 1u64, 10u64)
+        let v_res: Vars = Vars.new().set_str("path", p_res).set_str("frag", f_res)
+        let u_res: str = t_res.expand(v_res)?
+        let .Some(e_res) = t_res.extract(u_res) else { assert false; return () }
+        assert e_res.get_str("path") == .Some(p_res)
+        assert e_res.get_str("frag") == .Some(f_res)
+        assert t_res.expand(e_res)? == u_res
+    }
+}
+
+test "property: prefix modifier truncates strictly by Unicode scalar count without splitting UTF-8" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let s: str = draw_utf8_value(mut t, 0u64, 14u64)
+        let max_chars: u64 = 1u64 + t.pick(12u64)
+        let tmpl_str: str = "{s:${max_chars}}"
+        let vars: Vars = Vars.new().set_str("s", s)
+        let expanded: str = expand(tmpl_str, vars)?
+        let .Some(decoded) = pct_decode(expanded) else { assert false; return () }
+        let want_chars: u64 = std.num.min<u64>(std.text.char_count(s), max_chars)
+        assert std.text.char_count(decoded) == want_chars
+        assert s.starts_with(decoded)
+    }
+}

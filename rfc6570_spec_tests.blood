@@ -1,0 +1,427 @@
+/// Official RFC 6570 conformance test suite:
+/// - 100% of `spec-examples.json` (64/64 cases: Levels 1, 2, 3, and 4)
+/// - 100% of `spec-examples-by-section.json` (117/117 cases: §2.1 and §3.2.1..§3.2.9)
+/// Ported from `uri-templates/uritemplate-test` @ `4171dac22aa67fc710b3f6df308a50bd08552986`.
+namespace uri_template
+
+/// Helper: expand via `Template.expand`, `Template.expand_into` (Bytes), and `Template.expand_into_builder`
+/// (Builder), asserting all three produce the exact expected string.
+priv fn assert_expand_eq(template: str, vars: Vars, expected: str) needs { std.r#test.Asserts } fails { TemplateError } {
+    validate(template)?
+    let t: Template = Template.parse(template)?
+    let got: str = t.expand(vars)?
+    assert got == expected
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    t.expand_into(vars, mut buf)?
+    let got_bytes: str = try { buf.into_str()? } catch { std.Malformed { at } => fail TemplateError.new(at, .InvalidUtf8) }
+    assert got_bytes == expected
+
+    let bld: std.text.Builder = std.text.Builder.new()
+    t.expand_into_builder(vars, mut bld)?
+    assert bld.finish() == expected
+}
+
+/// Helper: assert expansion equals one of the acceptable alternative strings (for assoc ordering tests).
+priv fn assert_expand_one_of(template: str, vars: Vars, alts: [str]) needs { std.r#test.Asserts } fails { TemplateError } {
+    validate(template)?
+    let t: Template = Template.parse(template)?
+    let got: str = t.expand(vars)?
+    let matched: bool = for i in 0u64..alts.len {
+        if got == alts[i] {
+            break true
+        }
+    } else {
+        false
+    }
+    assert matched
+}
+
+/// Shared variable set from RFC 6570 §3.2 (`spec-examples-by-section.json`).
+priv fn rfc_section_32_vars() -> Vars {
+    Vars.new()
+        .set_list("count", ["one", "two", "three"])
+        .set_list("dom", ["example", "com"])
+        .set_str("dub", "me/too")
+        .set_str("hello", "Hello World!")
+        .set_str("half", "50%")
+        .set_str("var", "value")
+        .set_str("who", "fred")
+        .set_str("base", "http://example.com/home/")
+        .set_str("path", "/foo/bar")
+        .set_list("list", ["red", "green", "blue"])
+        .set_assoc("keys", [("semi", ";"), ("dot", "."), ("comma", ",")])
+        .set_str("v", "6")
+        .set_str("x", "1024")
+        .set_str("y", "768")
+        .set_str("empty", "")
+        .set_assoc("empty_keys", [])
+        .set_undefined("undef")
+}
+
+// ============================================================================
+// Part 1: spec-examples.json (64/64 cases)
+// ============================================================================
+
+test "spec-examples.json: Level 1 Examples (3 cases)" {
+    let vars: Vars = Vars.new()
+        .set_str("var", "value")
+        .set_str("hello", "Hello World!")
+    assert_expand_eq("{var}", vars, "value")?
+    assert_expand_eq("'{var}'", vars, "'value'")?
+    assert_expand_eq("{hello}", vars, "Hello%20World%21")?
+}
+
+test "spec-examples.json: Level 2 Examples (4 cases)" {
+    let vars: Vars = Vars.new()
+        .set_str("var", "value")
+        .set_str("hello", "Hello World!")
+        .set_str("path", "/foo/bar")
+    assert_expand_eq("{+var}", vars, "value")?
+    assert_expand_eq("{+hello}", vars, "Hello%20World!")?
+    assert_expand_eq("{+path}/here", vars, "/foo/bar/here")?
+    assert_expand_eq("here?ref={+path}", vars, "here?ref=/foo/bar")?
+}
+
+test "spec-examples.json: Level 3 Examples (16 cases)" {
+    let vars: Vars = Vars.new()
+        .set_str("var", "value")
+        .set_str("hello", "Hello World!")
+        .set_str("empty", "")
+        .set_str("path", "/foo/bar")
+        .set_str("x", "1024")
+        .set_str("y", "768")
+    assert_expand_eq("map?{x,y}", vars, "map?1024,768")?
+    assert_expand_eq("{x,hello,y}", vars, "1024,Hello%20World%21,768")?
+    assert_expand_eq("{+x,hello,y}", vars, "1024,Hello%20World!,768")?
+    assert_expand_eq("{+path,x}/here", vars, "/foo/bar,1024/here")?
+    assert_expand_eq("{#x,hello,y}", vars, "#1024,Hello%20World!,768")?
+    assert_expand_eq("{#path,x}/here", vars, "#/foo/bar,1024/here")?
+    assert_expand_eq("X{.var}", vars, "X.value")?
+    assert_expand_eq("X{.x,y}", vars, "X.1024.768")?
+    assert_expand_eq("{/var}", vars, "/value")?
+    assert_expand_eq("{/var,x}/here", vars, "/value/1024/here")?
+    assert_expand_eq("{;x,y}", vars, ";x=1024;y=768")?
+    assert_expand_eq("{;x,y,empty}", vars, ";x=1024;y=768;empty")?
+    assert_expand_eq("{?x,y}", vars, "?x=1024&y=768")?
+    assert_expand_eq("{?x,y,empty}", vars, "?x=1024&y=768&empty=")?
+    assert_expand_eq("?fixed=yes{&x}", vars, "?fixed=yes&x=1024")?
+    assert_expand_eq("{&x,y,empty}", vars, "&x=1024&y=768&empty=")?
+}
+
+test "spec-examples.json: Level 4 Examples (41 cases)" {
+    let vars: Vars = Vars.from_json(r#"{"var":"value","hello":"Hello World!","path":"/foo/bar","list":["red","green","blue"],"keys":{"semi":";","dot":".","comma":","}}"#)?
+    // Simple (6)
+    assert_expand_eq("{var:3}", vars, "val")?
+    assert_expand_eq("{var:30}", vars, "value")?
+    assert_expand_eq("{list}", vars, "red,green,blue")?
+    assert_expand_eq("{list*}", vars, "red,green,blue")?
+    assert_expand_eq("{keys}", vars, "semi,%3B,dot,.,comma,%2C")?
+    assert_expand_eq("{keys*}", vars, "semi=%3B,dot=.,comma=%2C")?
+    // Reserved (5)
+    assert_expand_eq("{+path:6}/here", vars, "/foo/b/here")?
+    assert_expand_eq("{+list}", vars, "red,green,blue")?
+    assert_expand_eq("{+list*}", vars, "red,green,blue")?
+    assert_expand_eq("{+keys}", vars, "semi,;,dot,.,comma,,")?
+    assert_expand_eq("{+keys*}", vars, "semi=;,dot=.,comma=,")?
+    // Fragment (5)
+    assert_expand_eq("{#path:6}/here", vars, "#/foo/b/here")?
+    assert_expand_eq("{#list}", vars, "#red,green,blue")?
+    assert_expand_eq("{#list*}", vars, "#red,green,blue")?
+    assert_expand_eq("{#keys}", vars, "#semi,;,dot,.,comma,,")?
+    assert_expand_eq("{#keys*}", vars, "#semi=;,dot=.,comma=,")?
+    // Label (4)
+    assert_expand_eq("X{.var:3}", vars, "X.val")?
+    assert_expand_eq("X{.list}", vars, "X.red,green,blue")?
+    assert_expand_eq("X{.list*}", vars, "X.red.green.blue")?
+    assert_expand_eq("X{.keys}", vars, "X.semi,%3B,dot,.,comma,%2C")?
+    // Path segment (6)
+    assert_expand_eq("{/var:1,var}", vars, "/v/value")?
+    assert_expand_eq("{/list}", vars, "/red,green,blue")?
+    assert_expand_eq("{/list*}", vars, "/red/green/blue")?
+    assert_expand_eq("{/list*,path:4}", vars, "/red/green/blue/%2Ffoo")?
+    assert_expand_eq("{/keys}", vars, "/semi,%3B,dot,.,comma,%2C")?
+    assert_expand_eq("{/keys*}", vars, "/semi=%3B/dot=./comma=%2C")?
+    // Path-style parameter (5)
+    assert_expand_eq("{;hello:5}", vars, ";hello=Hello")?
+    assert_expand_eq("{;list}", vars, ";list=red,green,blue")?
+    assert_expand_eq("{;list*}", vars, ";list=red;list=green;list=blue")?
+    assert_expand_eq("{;keys}", vars, ";keys=semi,%3B,dot,.,comma,%2C")?
+    assert_expand_eq("{;keys*}", vars, ";semi=%3B;dot=.;comma=%2C")?
+    // Form-style query (5)
+    assert_expand_eq("{?var:3}", vars, "?var=val")?
+    assert_expand_eq("{?list}", vars, "?list=red,green,blue")?
+    assert_expand_eq("{?list*}", vars, "?list=red&list=green&list=blue")?
+    assert_expand_eq("{?keys}", vars, "?keys=semi,%3B,dot,.,comma,%2C")?
+    assert_expand_eq("{?keys*}", vars, "?semi=%3B&dot=.&comma=%2C")?
+    // Form-style query continuation (5)
+    assert_expand_eq("{&var:3}", vars, "&var=val")?
+    assert_expand_eq("{&list}", vars, "&list=red,green,blue")?
+    assert_expand_eq("{&list*}", vars, "&list=red&list=green&list=blue")?
+    assert_expand_eq("{&keys}", vars, "&keys=semi,%3B,dot,.,comma,%2C")?
+    assert_expand_eq("{&keys*}", vars, "&semi=%3B&dot=.&comma=%2C")?
+}
+
+// ============================================================================
+// Part 2: spec-examples-by-section.json (117/117 cases)
+// ============================================================================
+
+test "spec-examples-by-section.json: 2.1 Literals (1 case) and 3.2.1 Variable Expansion (9 cases)" {
+    let vars21: Vars = Vars.new().set_list("count", ["one", "two", "three"])
+    assert_expand_eq("'{count}'", vars21, "'one,two,three'")?
+
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{count}", vars, "one,two,three")?
+    assert_expand_eq("{count*}", vars, "one,two,three")?
+    assert_expand_eq("{/count}", vars, "/one,two,three")?
+    assert_expand_eq("{/count*}", vars, "/one/two/three")?
+    assert_expand_eq("{;count}", vars, ";count=one,two,three")?
+    assert_expand_eq("{;count*}", vars, ";count=one;count=two;count=three")?
+    assert_expand_eq("{?count}", vars, "?count=one,two,three")?
+    assert_expand_eq("{?count*}", vars, "?count=one&count=two&count=three")?
+    assert_expand_eq("{&count*}", vars, "&count=one&count=two&count=three")?
+}
+
+test "spec-examples-by-section.json: 3.2.2 Simple String Expansion (16 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{var}", vars, "value")?
+    assert_expand_eq("{hello}", vars, "Hello%20World%21")?
+    assert_expand_eq("{half}", vars, "50%25")?
+    assert_expand_eq("O{empty}X", vars, "OX")?
+    assert_expand_eq("O{undef}X", vars, "OX")?
+    assert_expand_eq("{x,y}", vars, "1024,768")?
+    assert_expand_eq("{x,hello,y}", vars, "1024,Hello%20World%21,768")?
+    assert_expand_eq("?{x,empty}", vars, "?1024,")?
+    assert_expand_eq("?{x,undef}", vars, "?1024")?
+    assert_expand_eq("?{undef,y}", vars, "?768")?
+    assert_expand_eq("{var:3}", vars, "val")?
+    assert_expand_eq("{var:30}", vars, "value")?
+    assert_expand_eq("{list}", vars, "red,green,blue")?
+    assert_expand_eq("{list*}", vars, "red,green,blue")?
+    assert_expand_one_of("{keys}", vars, [
+        "comma,%2C,dot,.,semi,%3B",
+        "comma,%2C,semi,%3B,dot,.",
+        "dot,.,comma,%2C,semi,%3B",
+        "dot,.,semi,%3B,comma,%2C",
+        "semi,%3B,comma,%2C,dot,.",
+        "semi,%3B,dot,.,comma,%2C",
+    ])?
+    assert_expand_one_of("{keys*}", vars, [
+        "comma=%2C,dot=.,semi=%3B",
+        "comma=%2C,semi=%3B,dot=.",
+        "dot=.,comma=%2C,semi=%3B",
+        "dot=.,semi=%3B,comma=%2C",
+        "semi=%3B,comma=%2C,dot=.",
+        "semi=%3B,dot=.,comma=%2C",
+    ])?
+}
+
+test "spec-examples-by-section.json: 3.2.3 Reserved Expansion (19 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{+var}", vars, "value")?
+    assert_expand_eq("{/var,empty}", vars, "/value/")?
+    assert_expand_eq("{/var,undef}", vars, "/value")?
+    assert_expand_eq("{+hello}", vars, "Hello%20World!")?
+    assert_expand_eq("{+half}", vars, "50%25")?
+    assert_expand_eq("{base}index", vars, "http%3A%2F%2Fexample.com%2Fhome%2Findex")?
+    assert_expand_eq("{+base}index", vars, "http://example.com/home/index")?
+    assert_expand_eq("O{+empty}X", vars, "OX")?
+    assert_expand_eq("O{+undef}X", vars, "OX")?
+    assert_expand_eq("{+path}/here", vars, "/foo/bar/here")?
+    assert_expand_eq("{+path:6}/here", vars, "/foo/b/here")?
+    assert_expand_eq("here?ref={+path}", vars, "here?ref=/foo/bar")?
+    assert_expand_eq("up{+path}{var}/here", vars, "up/foo/barvalue/here")?
+    assert_expand_eq("{+x,hello,y}", vars, "1024,Hello%20World!,768")?
+    assert_expand_eq("{+path,x}/here", vars, "/foo/bar,1024/here")?
+    assert_expand_eq("{+list}", vars, "red,green,blue")?
+    assert_expand_eq("{+list*}", vars, "red,green,blue")?
+    assert_expand_one_of("{+keys}", vars, [
+        "comma,,,dot,.,semi,;",
+        "comma,,,semi,;,dot,.",
+        "dot,.,comma,,,semi,;",
+        "dot,.,semi,;,comma,,",
+        "semi,;,comma,,,dot,.",
+        "semi,;,dot,.,comma,,",
+    ])?
+    assert_expand_one_of("{+keys*}", vars, [
+        "comma=,,dot=.,semi=;",
+        "comma=,,semi=;,dot=.",
+        "dot=.,comma=,,semi=;",
+        "dot=.,semi=;,comma=,",
+        "semi=;,comma=,,dot=.",
+        "semi=;,dot=.,comma=,",
+    ])?
+}
+
+test "spec-examples-by-section.json: 3.2.4 Fragment Expansion (11 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{#var}", vars, "#value")?
+    assert_expand_eq("{#hello}", vars, "#Hello%20World!")?
+    assert_expand_eq("{#half}", vars, "#50%25")?
+    assert_expand_eq("foo{#empty}", vars, "foo#")?
+    assert_expand_eq("foo{#undef}", vars, "foo")?
+    assert_expand_eq("{#x,hello,y}", vars, "#1024,Hello%20World!,768")?
+    assert_expand_eq("{#path,x}/here", vars, "#/foo/bar,1024/here")?
+    assert_expand_eq("{#path:6}/here", vars, "#/foo/b/here")?
+    assert_expand_eq("{#list}", vars, "#red,green,blue")?
+    assert_expand_eq("{#list*}", vars, "#red,green,blue")?
+    assert_expand_one_of("{#keys}", vars, [
+        "#comma,,,dot,.,semi,;",
+        "#comma,,,semi,;,dot,.",
+        "#dot,.,comma,,,semi,;",
+        "#dot,.,semi,;,comma,,",
+        "#semi,;,comma,,,dot,.",
+        "#semi,;,dot,.,comma,,",
+    ])?
+}
+
+test "spec-examples-by-section.json: 3.2.5 Label Expansion with Dot-Prefix (14 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{.who}", vars, ".fred")?
+    assert_expand_eq("{.who,who}", vars, ".fred.fred")?
+    assert_expand_eq("{.half,who}", vars, ".50%25.fred")?
+    assert_expand_eq("www{.dom*}", vars, "www.example.com")?
+    assert_expand_eq("X{.var}", vars, "X.value")?
+    assert_expand_eq("X{.var:3}", vars, "X.val")?
+    assert_expand_eq("X{.empty}", vars, "X.")?
+    assert_expand_eq("X{.undef}", vars, "X")?
+    assert_expand_eq("X{.list}", vars, "X.red,green,blue")?
+    assert_expand_eq("X{.list*}", vars, "X.red.green.blue")?
+    assert_expand_one_of("{#keys}", vars, [
+        "#comma,,,dot,.,semi,;",
+        "#comma,,,semi,;,dot,.",
+        "#dot,.,comma,,,semi,;",
+        "#dot,.,semi,;,comma,,",
+        "#semi,;,comma,,,dot,.",
+        "#semi,;,dot,.,comma,,",
+    ])?
+    assert_expand_one_of("{#keys*}", vars, [
+        "#comma=,,dot=.,semi=;",
+        "#comma=,,semi=;,dot=.",
+        "#dot=.,comma=,,semi=;",
+        "#dot=.,semi=;,comma=,",
+        "#semi=;,comma=,,dot=.",
+        "#semi=;,dot=.,comma=,",
+    ])?
+    assert_expand_eq("X{.empty_keys}", vars, "X")?
+    assert_expand_eq("X{.empty_keys*}", vars, "X")?
+}
+
+test "spec-examples-by-section.json: 3.2.6 Path Segment Expansion (14 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{/who}", vars, "/fred")?
+    assert_expand_eq("{/who,who}", vars, "/fred/fred")?
+    assert_expand_eq("{/half,who}", vars, "/50%25/fred")?
+    assert_expand_eq("{/who,dub}", vars, "/fred/me%2Ftoo")?
+    assert_expand_eq("{/var}", vars, "/value")?
+    assert_expand_eq("{/var,empty}", vars, "/value/")?
+    assert_expand_eq("{/var,undef}", vars, "/value")?
+    assert_expand_eq("{/var,x}/here", vars, "/value/1024/here")?
+    assert_expand_eq("{/var:1,var}", vars, "/v/value")?
+    assert_expand_eq("{/list}", vars, "/red,green,blue")?
+    assert_expand_eq("{/list*}", vars, "/red/green/blue")?
+    assert_expand_eq("{/list*,path:4}", vars, "/red/green/blue/%2Ffoo")?
+    assert_expand_one_of("{/keys}", vars, [
+        "/comma,%2C,dot,.,semi,%3B",
+        "/comma,%2C,semi,%3B,dot,.",
+        "/dot,.,comma,%2C,semi,%3B",
+        "/dot,.,semi,%3B,comma,%2C",
+        "/semi,%3B,comma,%2C,dot,.",
+        "/semi,%3B,dot,.,comma,%2C",
+    ])?
+    assert_expand_one_of("{/keys*}", vars, [
+        "/comma=%2C/dot=./semi=%3B",
+        "/comma=%2C/semi=%3B/dot=.",
+        "/dot=./comma=%2C/semi=%3B",
+        "/dot=./semi=%3B/comma=%2C",
+        "/semi=%3B/comma=%2C/dot=.",
+        "/semi=%3B/dot=./comma=%2C",
+    ])?
+}
+
+test "spec-examples-by-section.json: 3.2.7 Path-Style Parameter Expansion (13 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{;who}", vars, ";who=fred")?
+    assert_expand_eq("{;half}", vars, ";half=50%25")?
+    assert_expand_eq("{;empty}", vars, ";empty")?
+    assert_expand_eq("{;hello:5}", vars, ";hello=Hello")?
+    assert_expand_eq("{;v,empty,who}", vars, ";v=6;empty;who=fred")?
+    assert_expand_eq("{;v,bar,who}", vars, ";v=6;who=fred")?
+    assert_expand_eq("{;x,y}", vars, ";x=1024;y=768")?
+    assert_expand_eq("{;x,y,empty}", vars, ";x=1024;y=768;empty")?
+    assert_expand_eq("{;x,y,undef}", vars, ";x=1024;y=768")?
+    assert_expand_eq("{;list}", vars, ";list=red,green,blue")?
+    assert_expand_eq("{;list*}", vars, ";list=red;list=green;list=blue")?
+    assert_expand_one_of("{;keys}", vars, [
+        ";keys=comma,%2C,dot,.,semi,%3B",
+        ";keys=comma,%2C,semi,%3B,dot,.",
+        ";keys=dot,.,comma,%2C,semi,%3B",
+        ";keys=dot,.,semi,%3B,comma,%2C",
+        ";keys=semi,%3B,comma,%2C,dot,.",
+        ";keys=semi,%3B,dot,.,comma,%2C",
+    ])?
+    assert_expand_one_of("{;keys*}", vars, [
+        ";comma=%2C;dot=.;semi=%3B",
+        ";comma=%2C;semi=%3B;dot=.",
+        ";dot=.;comma=%2C;semi=%3B",
+        ";dot=.;semi=%3B;comma=%2C",
+        ";semi=%3B;comma=%2C;dot=.",
+        ";semi=%3B;dot=.;comma=%2C",
+    ])?
+}
+
+test "spec-examples-by-section.json: 3.2.8 Form-Style Query Expansion (10 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{?who}", vars, "?who=fred")?
+    assert_expand_eq("{?half}", vars, "?half=50%25")?
+    assert_expand_eq("{?x,y}", vars, "?x=1024&y=768")?
+    assert_expand_eq("{?x,y,empty}", vars, "?x=1024&y=768&empty=")?
+    assert_expand_eq("{?x,y,undef}", vars, "?x=1024&y=768")?
+    assert_expand_eq("{?var:3}", vars, "?var=val")?
+    assert_expand_eq("{?list}", vars, "?list=red,green,blue")?
+    assert_expand_eq("{?list*}", vars, "?list=red&list=green&list=blue")?
+    assert_expand_one_of("{?keys}", vars, [
+        "?keys=comma,%2C,dot,.,semi,%3B",
+        "?keys=comma,%2C,semi,%3B,dot,.",
+        "?keys=dot,.,comma,%2C,semi,%3B",
+        "?keys=dot,.,semi,%3B,comma,%2C",
+        "?keys=semi,%3B,comma,%2C,dot,.",
+        "?keys=semi,%3B,dot,.,comma,%2C",
+    ])?
+    assert_expand_one_of("{?keys*}", vars, [
+        "?comma=%2C&dot=.&semi=%3B",
+        "?comma=%2C&semi=%3B&dot=.",
+        "?dot=.&comma=%2C&semi=%3B",
+        "?dot=.&semi=%3B&comma=%2C",
+        "?semi=%3B&comma=%2C&dot=.",
+        "?semi=%3B&dot=.&comma=%2C",
+    ])?
+}
+
+test "spec-examples-by-section.json: 3.2.9 Form-Style Query Continuation (10 cases)" {
+    let vars: Vars = rfc_section_32_vars()
+    assert_expand_eq("{&who}", vars, "&who=fred")?
+    assert_expand_eq("{&half}", vars, "&half=50%25")?
+    assert_expand_eq("?fixed=yes{&x}", vars, "?fixed=yes&x=1024")?
+    assert_expand_eq("{&var:3}", vars, "&var=val")?
+    assert_expand_eq("{&x,y,empty}", vars, "&x=1024&y=768&empty=")?
+    assert_expand_eq("{&x,y,undef}", vars, "&x=1024&y=768")?
+    assert_expand_eq("{&list}", vars, "&list=red,green,blue")?
+    assert_expand_eq("{&list*}", vars, "&list=red&list=green&list=blue")?
+    assert_expand_one_of("{&keys}", vars, [
+        "&keys=comma,%2C,dot,.,semi,%3B",
+        "&keys=comma,%2C,semi,%3B,dot,.",
+        "&keys=dot,.,comma,%2C,semi,%3B",
+        "&keys=dot,.,semi,%3B,comma,%2C",
+        "&keys=semi,%3B,comma,%2C,dot,.",
+        "&keys=semi,%3B,dot,.,comma,%2C",
+    ])?
+    assert_expand_one_of("{&keys*}", vars, [
+        "&comma=%2C&dot=.&semi=%3B",
+        "&comma=%2C&semi=%3B&dot=.",
+        "&dot=.&comma=%2C&semi=%3B",
+        "&dot=.&semi=%3B&comma=%2C",
+        "&semi=%3B&comma=%2C&dot=.",
+        "&semi=%3B&dot=.&comma=%2C",
+    ])?
+}

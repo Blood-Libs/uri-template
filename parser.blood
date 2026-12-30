@@ -1,0 +1,311 @@
+/// Strict RFC 6570 §2 URI Template parser and zero-allocation validator (`validate`,
+/// `validate_bytes`, `template_level`, `Template.parse`, `parse`).
+namespace uri_template
+
+/// Maximum allowed value for an RFC 6570 §2.4.1 prefix modifier (`1..=9999`).
+pub const MAX_PREFIX_LEN: u16 = 9999u16
+
+/// Parse an RFC 6570 §2.2 operator byte following `'{'`.
+/// Returns `(op, consumed_byte)` or fails with `.ReservedOperator` for `= , ! @ |`.
+@inline
+priv fn classify_operator(b: u8, pos: u64) -> (Operator, bool) fails { TemplateError } {
+    if b == 43u8 { return (.Reserved, true) }      // '+'
+    if b == 35u8 { return (.Fragment, true) }      // '#'
+    if b == 46u8 { return (.Label, true) }         // '.'
+    if b == 47u8 { return (.PathSegment, true) }   // '/'
+    if b == 59u8 { return (.PathParam, true) }     // ';'
+    if b == 63u8 { return (.Query, true) }         // '?'
+    if b == 38u8 { return (.QueryCont, true) }     // '&'
+    // RFC 6570 §2.2 reserved operators: '=' ',' '!' '@' '|'
+    if b == 61u8 || b == 44u8 || b == 33u8 || b == 64u8 || b == 124u8 {
+        fail TemplateError.new(pos, .ReservedOperator)
+    }
+    (.Simple, false)
+}
+
+/// Validate a single `varspec = varname [ ":" max-length / "*" ]` starting at `pos` with zero heap allocations.
+/// Returns `(name_end, modifier, next_pos)` where `bytes[next_pos]` is `','` or `'}'`.
+@inline
+priv fn scan_varspec(bytes: [u8], start: u64) -> (u64, Modifier, u64) fails { TemplateError } {
+    let n: u64 = bytes.len
+    if start >= n {
+        fail TemplateError.new(start, .UnclosedExpression)
+    }
+    let i: u64 = start
+    // First token of varname MUST be varchar (cannot start with '.', ',', '}', ':', '*').
+    let first: u8 = bytes[i]
+    if first == 44u8 || first == 125u8 {
+        fail TemplateError.new(i, .EmptyVarName)
+    }
+    if first == 46u8 {
+        fail TemplateError.new(i, .InvalidVarName)
+    }
+    let prev_dot: bool = false
+    let has_varchar: bool = false
+    while i < n {
+        let b: u8 = bytes[i]
+        if VARCHAR_ASCII_LUT[b.to_u64()] != 0u8 {
+            prev_dot = false
+            has_varchar = true
+            i += 1u64
+        } else if b == 37u8 {
+            if !is_pct_triplet(bytes, i) {
+                fail TemplateError.new(i, .InvalidPercentEncoding)
+            }
+            prev_dot = false
+            has_varchar = true
+            i += 3u64
+        } else if b == 46u8 {
+            // '.' inside varname: cannot be leading or consecutive ('..').
+            if prev_dot {
+                fail TemplateError.new(i, .ConsecutiveDotInVarName)
+            }
+            prev_dot = true
+            i += 1u64
+        } else if b == 58u8 || b == 42u8 || b == 44u8 || b == 125u8 {
+            break
+        } else {
+            fail TemplateError.new(i, .InvalidVarName)
+        }
+    }
+    if !has_varchar {
+        fail TemplateError.new(start, .EmptyVarName)
+    }
+    if prev_dot {
+        fail TemplateError.new(i - 1u64, .TrailingDotInVarName)
+    }
+    let name_end: u64 = i
+    if i >= n {
+        fail TemplateError.new(i, .UnclosedExpression)
+    }
+    let term: u8 = bytes[i]
+    if term == 44u8 || term == 125u8 {
+        return (name_end, .None, i)
+    }
+    if term == 42u8 {
+        // Explode modifier '*'
+        let after_star: u64 = i + 1u64
+        if after_star >= n {
+            fail TemplateError.new(after_star, .UnclosedExpression)
+        }
+        let next_b: u8 = bytes[after_star]
+        if next_b != 44u8 && next_b != 125u8 {
+            fail TemplateError.new(after_star, .InvalidModifier)
+        }
+        return (name_end, .Explode, after_star)
+    }
+    // Prefix modifier ':' max-length = %x31-39 0*3DIGIT (1..=9999)
+    let mod_start: u64 = i + 1u64
+    if mod_start >= n {
+        fail TemplateError.new(mod_start, .UnclosedExpression)
+    }
+    let d0: u8 = bytes[mod_start]
+    if d0 < 49u8 || d0 > 57u8 {
+        // Rejects empty ':', leading '0', and non-digits.
+        fail TemplateError.new(mod_start, .InvalidPrefixModifier)
+    }
+    let acc: u64 = (d0 - 48u8).to_u64()
+    let digits: u64 = 1u64
+    let j: u64 = mod_start + 1u64
+    while j < n {
+        let dj: u8 = bytes[j]
+        if dj >= 48u8 && dj <= 57u8 {
+            digits += 1u64
+            if digits > 4u64 {
+                fail TemplateError.new(j, .PrefixTooLarge)
+            }
+            acc = acc * 10u64 + (dj - 48u8).to_u64()
+            j += 1u64
+        } else {
+            break
+        }
+    }
+    if j >= n {
+        fail TemplateError.new(j, .UnclosedExpression)
+    }
+    let after_b: u8 = bytes[j]
+    if after_b != 44u8 && after_b != 125u8 {
+        // Rejects trailing '*' (e.g. `:2*`) or stray characters (`:color?`).
+        if after_b == 42u8 {
+            fail TemplateError.new(j, .InvalidModifier)
+        }
+        fail TemplateError.new(j, .InvalidPrefixModifier)
+    }
+    (name_end, .Prefix(acc.to_u16()), j)
+}
+
+/// Zero-allocation strict RFC 6570 validation over raw bytes that also computes the
+/// template's compliance level (`1..=4`). Proven under `@budget(max_heap_allocs: 0)`.
+pub fn validate_bytes_level(bytes: [u8]) -> u8 fails { TemplateError } {
+    let n: u64 = bytes.len
+    let i: u64 = 0u64
+    let level: u8 = 1u8
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 123u8 {
+            // '{' expression start
+            let expr_start: u64 = i
+            i += 1u64
+            if i >= n {
+                fail TemplateError.new(expr_start, .UnclosedExpression)
+            }
+            if bytes[i] == 125u8 {
+                fail TemplateError.new(expr_start, .EmptyExpression)
+            }
+            let (op, consumed) = classify_operator(bytes[i], i)?
+            if consumed {
+                i += 1u64
+            }
+            let op_lvl: u8 = op.min_level()
+            if op_lvl > level {
+                level = op_lvl
+            }
+            let var_count: u64 = 0u64
+            while true {
+                let (_, modifier, next_pos) = scan_varspec(bytes, i)?
+                var_count += 1u64
+                if !(modifier is .None) {
+                    level = 4u8
+                }
+                if bytes[next_pos] == 44u8 {
+                    i = next_pos + 1u64
+                } else {
+                    // bytes[next_pos] == '}'
+                    i = next_pos + 1u64
+                    break
+                }
+            }
+            if var_count > 1u64 && level < 3u8 {
+                level = 3u8
+            }
+        } else if b == 125u8 {
+            fail TemplateError.new(i, .UnmatchedCloseBrace)
+        } else if b == 37u8 {
+            if !is_pct_triplet(bytes, i) {
+                fail TemplateError.new(i, .InvalidPercentEncoding)
+            }
+            i += 3u64
+        } else if b < 128u8 {
+            if RESERVED_PLUS_UNRESERVED_LUT[b.to_u64()] == 0u8 {
+                fail TemplateError.new(i, .InvalidLiteralChar)
+            }
+            i += 1u64
+        } else {
+            let (cp, step) = decode_utf8_strict(bytes, i)?
+            if !is_ucschar_or_iprivate(cp) {
+                fail TemplateError.new(i, .InvalidLiteralChar)
+            }
+            i += step
+        }
+    }
+    level
+}
+
+/// Strictly validate an RFC 6570 URI Template string with zero heap allocations.
+@inline
+pub fn validate(template: str) fails { TemplateError } {
+    let _ = validate_bytes_level(template)?
+}
+
+/// Strictly validate an RFC 6570 URI Template byte slice (including strict UTF-8 checks)
+/// with zero heap allocations.
+@inline
+pub fn validate_bytes(bytes: [u8]) fails { TemplateError } {
+    let _ = validate_bytes_level(bytes)?
+}
+
+/// Validate `template` with zero heap allocations and return its RFC 6570 level (`1..=4`).
+@inline
+pub fn template_level(template: str) -> u8 fails { TemplateError } {
+    validate_bytes_level(template)?
+}
+
+/// Parse and compile an RFC 6570 URI Template string into an immutable `Template`.
+pub fn Template.parse(template: str) -> Template fails { TemplateError } {
+    let bytes: [u8] = template
+    let n: u64 = bytes.len
+    let parts: Vec<Part> = Vec.new<Part>()
+    let level: u8 = 1u8
+    let lit_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == 123u8 {
+            if i > lit_start {
+                parts.push(.Literal { text: template[lit_start..i].clone() })
+            }
+            let expr_start: u64 = i
+            i += 1u64
+            if i >= n {
+                fail TemplateError.new(expr_start, .UnclosedExpression)
+            }
+            if bytes[i] == 125u8 {
+                fail TemplateError.new(expr_start, .EmptyExpression)
+            }
+            let (op, consumed) = classify_operator(bytes[i], i)?
+            if consumed {
+                i += 1u64
+            }
+            let op_lvl: u8 = op.min_level()
+            if op_lvl > level {
+                level = op_lvl
+            }
+            let vars: Vec<VarSpec> = Vec.new<VarSpec>()
+            while true {
+                let spec_start: u64 = i
+                let (name_end, modifier, next_pos) = scan_varspec(bytes, i)?
+                if !(modifier is .None) {
+                    level = 4u8
+                }
+                vars.push(VarSpec {
+                    name: template[spec_start..name_end].clone(),
+                    modifier,
+                    byte_offset: spec_start,
+                })
+                if bytes[next_pos] == 44u8 {
+                    i = next_pos + 1u64
+                } else {
+                    i = next_pos + 1u64
+                    break
+                }
+            }
+            if vars.len() > 1u64 && level < 3u8 {
+                level = 3u8
+            }
+            parts.push(.Expression { op, vars: move vars, byte_offset: expr_start })
+            lit_start = i
+        } else if b == 125u8 {
+            fail TemplateError.new(i, .UnmatchedCloseBrace)
+        } else if b == 37u8 {
+            if !is_pct_triplet(bytes, i) {
+                fail TemplateError.new(i, .InvalidPercentEncoding)
+            }
+            i += 3u64
+        } else if b < 128u8 {
+            if RESERVED_PLUS_UNRESERVED_LUT[b.to_u64()] == 0u8 {
+                fail TemplateError.new(i, .InvalidLiteralChar)
+            }
+            i += 1u64
+        } else {
+            let (cp, step) = decode_utf8_strict(bytes, i)?
+            if !is_ucschar_or_iprivate(cp) {
+                fail TemplateError.new(i, .InvalidLiteralChar)
+            }
+            i += step
+        }
+    }
+    if n > lit_start {
+        parts.push(.Literal { text: template[lit_start..n].clone() })
+    }
+    Template {
+        source: template.clone(),
+        parts,
+        level,
+    }
+}
+
+/// Top-level convenience alias for `Template.parse(template)`.
+@inline
+pub fn parse(template: str) -> Template fails { TemplateError } {
+    Template.parse(template)?
+}

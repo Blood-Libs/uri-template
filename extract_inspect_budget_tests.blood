@@ -1,0 +1,316 @@
+/// Tests for:
+/// - `@budget(max_heap_allocs: 0)` zero-allocation `validate`, `validate_bytes`, and `template_level`
+/// - `Template.level()` (Levels 1-4) and `Template.variables()` inspection
+/// - Reverse matcher / variable extractor (`Template.extract`, `extract`) across all 8 RFC 6570 operators
+/// - `Vars` CRUD, `SecureMap` custom key injection, and `Eq` / `Show`
+namespace uri_template
+
+// ============================================================================
+// Zero-allocation verification (@budget(max_heap_allocs: 0))
+// ============================================================================
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_valid_templates() -> bool fails { TemplateError } {
+    let t1: view str = ""
+    let t2: view str = "https://example.com/static/path%20ok"
+    let t3: view str = "https://example.com/users/{id}"
+    let t4: view str = "https://example.com/files/{+path}/meta{#section}"
+    let t5: view str = "https://api.example.com{/org,repo}/issues{?state,labels}{&page}"
+    let t6: view str = "/café{/list*,path:4}{;keys*}/lookup{?Stra%C3%9Fe}"
+    let t7: view str = "{var:9999}"
+
+    validate(t1)?
+    validate(t2)?
+    validate(t3)?
+    validate(t4)?
+    validate(t5)?
+    validate(t6)?
+    validate(t7)?
+
+    let l1: u8 = template_level(t1)?
+    let l2: u8 = template_level(t2)?
+    let l3: u8 = template_level(t3)?
+    let l4: u8 = template_level(t4)?
+    let l5: u8 = template_level(t5)?
+    let l6: u8 = template_level(t6)?
+    let l7: u8 = template_level(t7)?
+
+    l1 == 1u8 && l2 == 1u8 && l3 == 1u8 && l4 == 2u8 && l5 == 3u8 && l6 == 4u8 && l7 == 4u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_invalid_templates() -> bool {
+    let r1: Result<(), TemplateError> = try validate("{/id*")
+    let r2: Result<(), TemplateError> = try validate("/id*}")
+    let r3: Result<(), TemplateError> = try validate("{=path}")
+    let r4: Result<(), TemplateError> = try validate("{var:01}")
+    let r5: Result<(), TemplateError> = try validate("{var:10000}")
+    let r6: Result<(), TemplateError> = try validate("{x..y}")
+    let r7: Result<(), TemplateError> = try validate("bad space/{x}")
+    let bad_utf8: [u8; 3] = [0x61u8, 0xC0u8, 0xAFu8]
+    let r8: Result<(), TemplateError> = try validate_bytes(bad_utf8)
+
+    (r1 == .Err(TemplateError.new(5u64, .UnclosedExpression)))
+        && (r2 == .Err(TemplateError.new(4u64, .UnmatchedCloseBrace)))
+        && (r3 == .Err(TemplateError.new(1u64, .ReservedOperator)))
+        && (r4 == .Err(TemplateError.new(5u64, .InvalidPrefixModifier)))
+        && (r5 == .Err(TemplateError.new(9u64, .PrefixTooLarge)))
+        && (r6 == .Err(TemplateError.new(3u64, .ConsecutiveDotInVarName)))
+        && (r7 == .Err(TemplateError.new(3u64, .InvalidLiteralChar)))
+        && (r8 == .Err(TemplateError.new(1u64, .InvalidUtf8)))
+}
+
+test "validate, validate_bytes, and template_level allocate 0 heap blocks under @budget(max_heap_allocs: 0)" {
+    assert zero_alloc_validate_valid_templates()?
+    assert zero_alloc_validate_invalid_templates()
+}
+
+// ============================================================================
+// Template.level() and Template.variables() inspection
+// ============================================================================
+
+test "Template.level classifies Levels 1, 2, 3, and 4 accurately" {
+    // Level 1
+    assert Template.parse("")?.level() == 1u8
+    assert Template.parse("https://example.com/fixed")?.level() == 1u8
+    assert Template.parse("https://example.com/fixed")?.is_literal_only()
+    assert Template.parse("{var}")?.level() == 1u8
+    assert !Template.parse("{var}")?.is_literal_only()
+    assert Template.parse("/users/{id}/posts/{post_id}")?.level() == 1u8
+    // Level 2
+    assert Template.parse("{+var}")?.level() == 2u8
+    assert Template.parse("{#frag}")?.level() == 2u8
+    assert Template.parse("here?ref={+path}{#sec}")?.level() == 2u8
+    // Level 3
+    assert Template.parse("{x,y}")?.level() == 3u8
+    assert Template.parse("{+x,y}")?.level() == 3u8
+    assert Template.parse("{#x,y}")?.level() == 3u8
+    assert Template.parse("X{.var}")?.level() == 3u8
+    assert Template.parse("{/var}")?.level() == 3u8
+    assert Template.parse("{;var}")?.level() == 3u8
+    assert Template.parse("{?var}")?.level() == 3u8
+    assert Template.parse("{&var}")?.level() == 3u8
+    // Level 4
+    assert Template.parse("{var:3}")?.level() == 4u8
+    assert Template.parse("{list*}")?.level() == 4u8
+    assert Template.parse("{+path:6}/here")?.level() == 4u8
+    assert Template.parse("{/list*,path:4}")?.level() == 4u8
+    assert Template.parse("{?keys*}")?.level() == 4u8
+}
+
+test "Template.variables returns unique variables in first-appearance order" {
+    assert Template.parse("")?.variables().is_empty()
+    assert Template.parse("https://example.com/static")?.variables().is_empty()
+    assert Template.parse("{/var:1,var}{?x,y,var,Stra%C3%9Fe}")?.variables() == ["var", "x", "y", "Stra%C3%9Fe"]
+    let t: Template = Template.parse("https://api.example.com/{org}/{repo}/issues{?state,page}{#top}")?
+    assert t.variables() == ["org", "repo", "state", "page", "top"]
+    assert t.source() == "https://api.example.com/{org}/{repo}/issues{?state,page}{#top}"
+    assert t.parts().len == 7u64
+}
+
+// ============================================================================
+// Reverse Matcher / Variable Extractor (Template.extract)
+// ============================================================================
+
+test "extract: simple string, path segments, reserved, and automatic UTF-8 percent-decoding" {
+    // Simple {id} and multi-part paths
+    let t1: Template = Template.parse("/users/{id}/posts/{post_id}")?
+    let .Some(v1) = t1.extract("/users/alice%20smith/posts/42") else { assert false; return () }
+    assert v1.get_str("id") == .Some("alice smith")
+    assert v1.get_str("post_id") == .Some("42")
+
+    // Simple UTF-8 percent decoding
+    let .Some(v_utf8) = extract("/lookup/{word}", "/lookup/Gr%C3%BCner%20Weg")? else { assert false; return () }
+    assert v_utf8.get_str("word") == .Some("Grüner Weg")
+
+    // Path segments {/a,b} including encoded slash %2F and empty trailing segment
+    let t_path: Template = Template.parse("{/who,dub}")?
+    let .Some(vp) = t_path.extract("/fred/me%2Ftoo") else { assert false; return () }
+    assert vp.get_str("who") == .Some("fred")
+    assert vp.get_str("dub") == .Some("me/too")
+
+    let t_opt_path: Template = Template.parse("{/var,empty}")?
+    let .Some(vp_empty) = t_opt_path.extract("/value/") else { assert false; return () }
+    assert vp_empty.get_str("var") == .Some("value")
+    assert vp_empty.get_str("empty") == .Some("")
+    let .Some(vp_omit) = t_opt_path.extract("/value") else { assert false; return () }
+    assert vp_omit.get_str("var") == .Some("value")
+    assert !vp_omit.contains("empty")
+
+    // Reserved {+path} spanning slashes
+    let t_res: Template = Template.parse("/files/{+path}/meta")?
+    let .Some(vr) = t_res.extract("/files/docs/2026/my%20report.pdf/meta") else { assert false; return () }
+    assert vr.get_str("path") == .Some("docs/2026/my report.pdf")
+
+    // Non-ASCII literal in template ("café/{var}")
+    let .Some(vc) = extract("café/{var}", "caf%C3%A9/value")? else { assert false; return () }
+    assert vc.get_str("var") == .Some("value")
+}
+
+test "extract: query, query continuation, path-style params, labels, and fragments" {
+    // Query {?x,y,empty} including optional omission and out-of-order params
+    let t_q: Template = Template.parse("/search{?q,lang,empty}")?
+    let .Some(vq1) = t_q.extract("/search?q=URI%20Templates&lang=en&empty=") else { assert false; return () }
+    assert vq1.get_str("q") == .Some("URI Templates")
+    assert vq1.get_str("lang") == .Some("en")
+    assert vq1.get_str("empty") == .Some("")
+
+    let .Some(vq2) = t_q.extract("/search?lang=pt&q=blood") else { assert false; return () }
+    assert vq2.get_str("q") == .Some("blood")
+    assert vq2.get_str("lang") == .Some("pt")
+    assert !vq2.contains("empty")
+
+    let .Some(vq_none) = t_q.extract("/search") else { assert false; return () }
+    assert vq_none.is_empty()
+
+    // Query list and explode
+    let .Some(vql) = extract("{?list}", "?list=red,green,blue")? else { assert false; return () }
+    assert vql.get_cloned("list") == .Some(.List(["red", "green", "blue"]))
+    let .Some(vqle) = extract("{?list*}", "?list=red&list=green&list=blue")? else { assert false; return () }
+    assert vqle.get_cloned("list") == .Some(.List(["red", "green", "blue"]))
+
+    // Query + QueryCont + exploded Assoc
+    let t_combo: Template = Template.parse("/user{/id}{?token,tab}{&keys*}")?
+    let .Some(vcombo) = t_combo.extract("/user/admin?token=12345&tab=overview&key1=val1&key2=val2") else { assert false; return () }
+    assert vcombo.get_str("id") == .Some("admin")
+    assert vcombo.get_str("token") == .Some("12345")
+    assert vcombo.get_str("tab") == .Some("overview")
+    assert vcombo.get_cloned("keys") == .Some(.Assoc([("key1", "val1"), ("key2", "val2")]))
+
+    // Path-style params {;v,empty,who}
+    let .Some(vsemi) = extract("{;v,empty,who}", ";v=6;empty;who=fred")? else { assert false; return () }
+    assert vsemi.get_str("v") == .Some("6")
+    assert vsemi.get_str("empty") == .Some("")
+    assert vsemi.get_str("who") == .Some("fred")
+
+    // Label {.ext} (single var preserves dots) and {.dom*} (exploded list)
+    let .Some(vext) = extract("/archive/pkg{.ext}", "/archive/pkg.tar.gz")? else { assert false; return () }
+    assert vext.get_str("ext") == .Some("tar.gz")
+    let .Some(vdom) = extract("www{.dom*}", "www.example.com")? else { assert false; return () }
+    assert vdom.get_cloned("dom") == .Some(.List(["example", "com"]))
+
+    // Fragment {#frag} (present, empty, omitted)
+    let t_frag: Template = Template.parse("foo{#frag}")?
+    let .Some(vf1) = t_frag.extract("foo#intro%201") else { assert false; return () }
+    assert vf1.get_str("frag") == .Some("intro 1")
+    let .Some(vf2) = t_frag.extract("foo#") else { assert false; return () }
+    assert vf2.get_str("frag") == .Some("")
+    let .Some(vf3) = t_frag.extract("foo") else { assert false; return () }
+    assert vf3.is_empty()
+}
+
+test "extract: full composite URL, exploded path list+prefix, and duplicate variable consistency" {
+    let t_api: Template = Template.parse("https://api.example.com{/org,repo}/blob/{+file}{?ref,raw}{#line}")?
+    let .Some(va) = t_api.extract("https://api.example.com/Blood-Libs/uri-template/blob/src/extract.blood?ref=main&raw=1#L42") else {
+        assert false
+        return ()
+    }
+    assert va.get_str("org") == .Some("Blood-Libs")
+    assert va.get_str("repo") == .Some("uri-template")
+    assert va.get_str("file") == .Some("src/extract.blood")
+    assert va.get_str("ref") == .Some("main")
+    assert va.get_str("raw") == .Some("1")
+    assert va.get_str("line") == .Some("L42")
+
+    // Same composite template with optional query omitted, keeping fragment
+    let .Some(va_no_q) = t_api.extract("https://api.example.com/Blood-Libs/uri-template/blob/src/extract.blood#L99") else {
+        assert false
+        return ()
+    }
+    assert va_no_q.get_str("file") == .Some("src/extract.blood")
+    assert !va_no_q.contains("ref")
+    assert va_no_q.get_str("line") == .Some("L99")
+
+    // Same composite template with both query and fragment omitted
+    let .Some(va_plain) = t_api.extract("https://api.example.com/Blood-Libs/uri-template/blob/src/extract.blood") else {
+        assert false
+        return ()
+    }
+    assert va_plain.get_str("file") == .Some("src/extract.blood")
+    assert !va_plain.contains("ref")
+    assert !va_plain.contains("line")
+
+    // Exploded list followed by prefixed path: {/list*,path:4}
+    let .Some(vlp) = extract("{/list*,path:4}", "/red/green/blue/%2Ffoo")? else { assert false; return () }
+    assert vlp.get_cloned("list") == .Some(.List(["red", "green", "blue"]))
+    assert vlp.get_str("path") == .Some("/foo")
+
+    // Exploded assoc in path: {/keys*}
+    let .Some(vpk) = extract("{/keys*}", "/semi=%3B/dot=./comma=%2C")? else { assert false; return () }
+    assert vpk.get_cloned("keys") == .Some(.Assoc([("semi", ";"), ("dot", "."), ("comma", ",")]))
+
+    // Duplicate variable consistency: {/who,who} and {/var:1,var}
+    let t_dup: Template = Template.parse("{/who,who}")?
+    let .Some(vdup) = t_dup.extract("/fred/fred") else { assert false; return () }
+    assert vdup.get_str("who") == .Some("fred")
+    assert t_dup.extract("/fred/bob").is_none()
+
+    let t_pref: Template = Template.parse("{/var:1,var}")?
+    let .Some(vpref) = t_pref.extract("/v/value") else { assert false; return () }
+    assert vpref.get_str("var") == .Some("value")
+    assert t_pref.extract("/x/value").is_none()
+}
+
+test "extract: rejects mismatches, invalid percent/UTF-8, delimiter leaks, and respects step budget" {
+    // Unreserved {id} cannot span '/' or '?'
+    let t_u: Template = Template.parse("/users/{id}/posts")?
+    assert t_u.extract("/users/a/b/posts").is_none()
+    assert t_u.extract("/users/alice/comments").is_none()
+    assert Template.parse("/users/{id}")?.extract("/users/alice?debug=1").is_none()
+
+    // Invalid percent triplet and invalid UTF-8 decoded bytes
+    assert Template.parse("/{x}")?.extract("/bad%2G").is_none()
+    assert Template.parse("/{x}")?.extract("/bad%FF%FE").is_none()
+
+    // Prefix length constraint violated on extract
+    assert Template.parse("{var:3}")?.extract("value").is_none()
+    assert Template.parse("{var:3}")?.extract("val").is_some()
+
+    // Unknown query key without explode rejected
+    assert Template.parse("/s{?a}")?.extract("/s?a=1&b=2").is_none()
+    // Missing '=' in query rejected; extraneous '=' in empty path param rejected
+    assert Template.parse("{?a}")?.extract("?a").is_none()
+    assert Template.parse("{;a}")?.extract(";a=").is_none()
+
+    // Pathological backtracking template terminates quickly via MAX_EXTRACT_STEPS without trapping
+    let t_hard: Template = Template.parse("{+a}{+b}{+c}{+d}{+e}Z")?
+    assert t_hard.extract("aaaaaaaaaaaaaaaaaaaaaaaaaaaa").is_none()
+}
+
+test "Vars API: SecureMap custom key, Eq, Show, remove, clear, and typed views" {
+    let key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ])
+    let v1: Vars = Vars.with_key(key)
+    v1.insert_str("a", "1")
+    v1.insert_list("b", ["x", "y"])
+    v1.insert_assoc("c", [("k", "v")])
+
+    let v2: Vars = Vars.new()
+        .set_assoc("c", [("k", "v")])
+        .set_str("a", "1")
+        .set_list("b", ["x", "y"])
+
+    assert v1 == v2
+    assert v1.len() == 3u64
+    assert !v1.is_empty()
+    assert v1.get_str("a") == .Some("1")
+    if v1.get_list("b") is .Some(xs) {
+        assert xs.len == 2u64 && xs[0u64] == "x" && xs[1u64] == "y"
+    } else {
+        assert false
+    }
+    if v1.get_assoc("c") is .Some(ps) {
+        assert ps.len == 1u64 && ps[0u64].0 == "k" && ps[0u64].1 == "v"
+    } else {
+        assert false
+    }
+    let shown: str = "$v1"
+    assert shown.starts_with("Vars{") && shown.contains("a:")
+    assert v1.remove("a") == .Some(.String("1"))
+    assert !v1.contains("a")
+    assert v1 != v2
+    v1.clear()
+    assert v1.is_empty()
+}

@@ -1,0 +1,184 @@
+/// Compiled RFC 6570 URI Template AST (`Operator`, `Modifier`, `VarSpec`, `Part`, `Template`)
+/// and structural inspection (`level`, `variables`, `source`, `parts`).
+namespace uri_template
+
+/// All eight RFC 6570 §2.2 expansion operators (Levels 1-3).
+@derive(Copy, Eq, Show)
+pub enum Operator {
+    /// Simple string expansion (`{var}`, RFC 6570 §3.2.2, Level 1).
+    Simple,
+    /// Reserved expansion (`{+var}`, RFC 6570 §3.2.3, Level 2).
+    Reserved,
+    /// Fragment expansion (`{#var}`, RFC 6570 §3.2.4, Level 2).
+    Fragment,
+    /// Label expansion with dot-prefix (`{.var}`, RFC 6570 §3.2.5, Level 3).
+    Label,
+    /// Path segment expansion (`{/var}`, RFC 6570 §3.2.6, Level 3).
+    PathSegment,
+    /// Path-style parameter expansion (`{;var}`, RFC 6570 §3.2.7, Level 3).
+    PathParam,
+    /// Form-style query expansion (`{?var}`, RFC 6570 §3.2.8, Level 3).
+    Query,
+    /// Form-style query continuation (`{&var}`, RFC 6570 §3.2.9, Level 3).
+    QueryCont,
+}
+
+/// First-value prefix byte for `op`, or `0u8` when `first` is empty (RFC 6570 Appendix A).
+@inline
+pub fn Operator.first_byte(op: Operator) -> u8 {
+    match op {
+        .Simple => 0u8,
+        .Reserved => 0u8,
+        .Fragment => 35u8,    // '#'
+        .Label => 46u8,       // '.'
+        .PathSegment => 47u8, // '/'
+        .PathParam => 59u8,   // ';'
+        .Query => 63u8,       // '?'
+        .QueryCont => 38u8,   // '&'
+    }
+}
+
+/// Separator byte between consecutive expanded values for `op` (RFC 6570 Appendix A).
+@inline
+pub fn Operator.sep_byte(op: Operator) -> u8 {
+    match op {
+        .Simple => 44u8,      // ','
+        .Reserved => 44u8,    // ','
+        .Fragment => 44u8,    // ','
+        .Label => 46u8,       // '.'
+        .PathSegment => 47u8, // '/'
+        .PathParam => 59u8,   // ';'
+        .Query => 38u8,       // '&'
+        .QueryCont => 38u8,   // '&'
+    }
+}
+
+/// Whether `op` emits `name=value` (or `name` / `name=`) pairs (RFC 6570 Appendix A `named`).
+@inline
+pub fn Operator.is_named(op: Operator) -> bool {
+    op is .PathParam | .Query | .QueryCont
+}
+
+/// Whether `op` appends `'='` when a named variable's value is the empty string
+/// (RFC 6570 Appendix A `ifemp`: `true` for `?` and `&`, `false` for `;`).
+@inline
+pub fn Operator.eq_if_empty(op: Operator) -> bool {
+    op is .Query | .QueryCont
+}
+
+/// Whether `op` permits RFC 3986 `reserved` characters and pre-encoded `%XX` triplets
+/// without re-encoding (`true` for `+` and `#`, RFC 6570 Appendix A `allow = U+R`).
+@inline
+pub fn Operator.allow_reserved(op: Operator) -> bool {
+    op is .Reserved | .Fragment
+}
+
+/// Minimum RFC 6570 compliance level required by this operator alone (`1`, `2`, or `3`).
+@inline
+pub fn Operator.min_level(op: Operator) -> u8 {
+    match op {
+        .Simple => 1u8,
+        .Reserved | .Fragment => 2u8,
+        .Label | .PathSegment | .PathParam | .Query | .QueryCont => 3u8,
+    }
+}
+
+/// Level-4 value modifier on a variable specifier (RFC 6570 §2.4).
+@derive(Copy, Eq, Show)
+pub enum Modifier {
+    /// No modifier (`var`).
+    None,
+    /// Prefix truncation to at most `max_len` Unicode scalar values (`var:1` .. `var:9999`).
+    Prefix(u16),
+    /// Composite value explosion (`var*`).
+    Explode,
+}
+
+/// A single variable specification within an RFC 6570 expression (`varname [modifier]`).
+@derive(Eq, Show)
+pub struct VarSpec {
+    /// Raw RFC 6570 variable name (`ALPHA / DIGIT / "_" / "." / pct-encoded`).
+    pub name: str,
+    /// Optional Level-4 prefix or explode modifier.
+    pub modifier: Modifier,
+    /// 0-based byte offset of this variable spec within the source template.
+    pub byte_offset: u64,
+}
+
+/// A single compiled segment of an RFC 6570 URI Template.
+@derive(Eq, Show)
+pub enum Part {
+    /// Validated literal text (copied directly for ASCII / `%XX`, UTF-8 percent-encoded for `ucschar`/`iprivate`).
+    Literal { pub text: str },
+    /// Parsed `{[op]varspec *("," varspec)}` expression.
+    Expression {
+        pub op: Operator,
+        pub vars: Vec<VarSpec>,
+        pub byte_offset: u64,
+    },
+}
+
+/// A compiled, immutable RFC 6570 URI Template ready for repeated zero-reparse expansion
+/// and reverse variable extraction.
+@derive(Eq, Show)
+pub struct Template {
+    priv source: str,
+    priv parts: Vec<Part>,
+    priv level: u8,
+}
+
+/// Original template string passed to `Template.parse`.
+@inline
+pub fn Template.source(t: Template) -> view str {
+    t.source
+}
+
+/// Compiled AST parts (literals and expressions) as a zero-copy slice.
+@inline
+pub fn Template.parts(t: Template) -> [Part] {
+    t.parts.view_of()
+}
+
+/// RFC 6570 syntactic compliance level (`1`, `2`, `3`, or `4`) of this template.
+///
+/// - Level 1: literal-only or single-variable simple `{var}` expressions without modifiers.
+/// - Level 2: single-variable `{+var}` or `{#var}` expressions without modifiers.
+/// - Level 3: `.`, `/`, `;`, `?`, `&` operators or multi-variable lists `{x,y}` without modifiers.
+/// - Level 4: any prefix (`:N`) or explode (`*`) modifier.
+@inline
+pub fn Template.level(t: Template) -> u8 {
+    t.level
+}
+
+/// True iff the template contains no expressions (pure literal).
+@inline
+pub fn Template.is_literal_only(t: Template) -> bool {
+    for part in t.parts {
+        if part is .Expression { .. } {
+            return false
+        }
+    }
+    true
+}
+
+/// Return all unique variable names referenced by `t` in order of first appearance.
+pub fn Template.variables(t: Template) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for part in t.parts {
+        if part is .Expression { vars, .. } {
+            for spec in vars {
+                let seen: bool = for existing in out {
+                    if existing == spec.name {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen {
+                    out.push(spec.name.clone())
+                }
+            }
+        }
+    }
+    out
+}

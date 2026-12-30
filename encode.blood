@@ -1,0 +1,407 @@
+/// 256-byte O(1) lookup tables (RFC 3986 / RFC 6570 / RFC 3987), percent-encoding/decoding,
+/// UTF-8 scalar validation, and codepoint-aware prefix truncation.
+namespace uri_template
+
+/// Uppercase hexadecimal digits (`0-9A-F`) for canonical RFC 3986 / RFC 6570 percent-encoding.
+priv const HEX_UPPER: [u8; 16] = [
+    48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8,
+    56u8, 57u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8,
+]
+
+/// Sentinel value returned by `HEX_DECODE` for non-hexadecimal bytes.
+priv const HEX_INVALID: u8 = 255u8
+
+/// 256-byte case-insensitive hexadecimal decode LUT (`0-9` -> `0..9`, `A-F`/`a-f` -> `10..15`, else `255`).
+priv const HEX_DECODE: [u8; 256] = [
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    0u8,   1u8,   2u8,   3u8,   4u8,   5u8,   6u8,   7u8,   8u8,   9u8,   255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 10u8,  11u8,  12u8,  13u8,  14u8,  15u8,  255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+]
+
+/// 256-byte LUT for RFC 3986 / RFC 6570 `unreserved` characters:
+/// `ALPHA / DIGIT / "-" / "." / "_" / "~"`.
+/// `1u8` = copy verbatim; `0u8` = percent-encode as `%XX`.
+priv const UNRESERVED_LUT: [u8; 256] = [
+    // 0x00..0x0F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: '-' (0x2D), '.' (0x2E)
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8,
+    // 0x30..0x3F: '0'..'9' (0x30..0x39)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x40..0x4F: 'A'..'O' (0x41..0x4F)
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x50..0x5F: 'P'..'Z' (0x50..0x5A), '_' (0x5F)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    // 0x60..0x6F: 'a'..'o' (0x61..0x6F)
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x70..0x7F: 'p'..'z' (0x70..0x7A), '~' (0x7E)
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    // 0x80..0xFF
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// 256-byte LUT for RFC 3986 / RFC 6570 `unreserved / reserved` characters:
+/// `unreserved` plus `gen-delims` (`:/?#[]@`) and `sub-delims` (`!$&'()*+,;=`).
+/// Note: `'%'` (`0x25`) is `0u8` here because `%XX` triplets are handled explicitly in reserved mode.
+/// This exact byte set is also the set of allowed single-byte ASCII template literals (RFC 6570 §2.1
+/// with Errata 6937 allowing `'`).
+priv const RESERVED_PLUS_UNRESERVED_LUT: [u8; 256] = [
+    // 0x00..0x0F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x10..0x1F
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x20..0x2F: SP=0, !=1, "=0, #=1, $=1, %=0, &=1, '=1, (=1, )=1, *=1, +=1, ,=1, -=1, .=1, /=1
+    0u8, 1u8, 0u8, 1u8, 1u8, 0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x30..0x3F: 0-9=1, :=1, ;=1, <=0, ==1, >=0, ?=1
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8,
+    // 0x40..0x4F: @=1, A-O=1
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x50..0x5F: P-Z=1, [=1, \=0, ]=1, ^=0, _=1
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 1u8, 0u8, 1u8,
+    // 0x60..0x6F: `=0, a-o=1
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x70..0x7F: p-z=1, {=0, |=0, }=0, ~=1, DEL=0
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8,
+    // 0x80..0xFF
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// 256-byte LUT for RFC 6570 §2.3 `varchar` ASCII characters (`ALPHA / DIGIT / "_"`).
+priv const VARCHAR_ASCII_LUT: [u8; 256] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x30..0x39: '0'..'9'
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    // 0x41..0x4F: 'A'..'O'
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x50..0x5A: 'P'..'Z', 0x5F: '_'
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 1u8,
+    // 0x61..0x6F: 'a'..'o'
+    0u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    // 0x70..0x7A: 'p'..'z'
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+
+/// Whether `bytes[pos..pos+3]` is a valid `%HEXDIG HEXDIG` percent-encoding triplet.
+@inline
+priv fn is_pct_triplet(bytes: [u8], pos: u64) -> bool {
+    pos + 2u64 < bytes.len
+        && bytes[pos] == 37u8
+        && HEX_DECODE[bytes[pos + 1u64].to_u64()] != HEX_INVALID
+        && HEX_DECODE[bytes[pos + 2u64].to_u64()] != HEX_INVALID
+}
+
+/// Whether Unicode scalar `cp` belongs to RFC 3987 §2.2 `ucschar` or `iprivate`,
+/// which RFC 6570 §2.1 permits inside template literals.
+@inline
+priv fn is_ucschar_or_iprivate(cp: u32) -> bool {
+    (cp >= 0x00A0u32 && cp <= 0xD7FFu32)
+        || (cp >= 0xE000u32 && cp <= 0xFDCFu32)
+        || (cp >= 0xFDF0u32 && cp <= 0xFFEFu32)
+        || ((cp >= 0x10000u32 && cp <= 0xDFFFDu32) && ((cp & 0xFFFFu32) <= 0xFFFDu32))
+        || (cp >= 0xE1000u32 && cp <= 0xEFFFDu32)
+        || (cp >= 0xF0000u32 && cp <= 0xFFFFDu32)
+        || (cp >= 0x100000u32 && cp <= 0x10FFFDu32)
+}
+
+/// Zero-allocation strict RFC 3629 UTF-8 decoder for a single scalar starting at `pos`.
+/// Returns `(codepoint, byte_len)` or fails with `TemplateError { byte_offset: pos, kind: .InvalidUtf8 }`.
+@inline
+priv fn decode_utf8_strict(bytes: [u8], pos: u64) -> (u32, u64) fails { TemplateError } {
+    if pos >= bytes.len {
+        fail TemplateError.new(pos, .InvalidUtf8)
+    }
+    let b0: u8 = bytes[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    let avail: u64 = bytes.len - pos
+    if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        if avail < 2u64 {
+            fail TemplateError.new(pos, .InvalidUtf8)
+        }
+        let b1: u8 = bytes[pos + 1u64]
+        if (b1 & 0xC0u8) != 0x80u8 {
+            fail TemplateError.new(pos, .InvalidUtf8)
+        }
+        let cp: u32 = ((b0.to_u32() & 0x1Fu32) << 6u32) | (b1.to_u32() & 0x3Fu32)
+        return (cp, 2u64)
+    }
+    if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        if avail < 3u64 {
+            fail TemplateError.new(pos, .InvalidUtf8)
+        }
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let lo1: u8 = if b0 == 0xE0u8 { 0xA0u8 } else { 0x80u8 }
+        let hi1: u8 = if b0 == 0xEDu8 { 0x9Fu8 } else { 0xBFu8 }
+        if b1 < lo1 || b1 > hi1 || (b2 & 0xC0u8) != 0x80u8 {
+            fail TemplateError.new(pos, .InvalidUtf8)
+        }
+        let cp: u32 = ((b0.to_u32() & 0x0Fu32) << 12u32)
+            | ((b1.to_u32() & 0x3Fu32) << 6u32)
+            | (b2.to_u32() & 0x3Fu32)
+        return (cp, 3u64)
+    }
+    if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        if avail < 4u64 {
+            fail TemplateError.new(pos, .InvalidUtf8)
+        }
+        let b1: u8 = bytes[pos + 1u64]
+        let b2: u8 = bytes[pos + 2u64]
+        let b3: u8 = bytes[pos + 3u64]
+        let lo1: u8 = if b0 == 0xF0u8 { 0x90u8 } else { 0x80u8 }
+        let hi1: u8 = if b0 == 0xF4u8 { 0x8Fu8 } else { 0xBFu8 }
+        if b1 < lo1 || b1 > hi1 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            fail TemplateError.new(pos, .InvalidUtf8)
+        }
+        let cp: u32 = ((b0.to_u32() & 0x07u32) << 18u32)
+            | ((b1.to_u32() & 0x3Fu32) << 12u32)
+            | ((b2.to_u32() & 0x3Fu32) << 6u32)
+            | (b3.to_u32() & 0x3Fu32)
+        return (cp, 4u64)
+    }
+    fail TemplateError.new(pos, .InvalidUtf8)
+}
+
+/// Append a single byte percent-encoded as uppercase `%XX`.
+@inline
+priv fn push_pct_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(37u8)
+    out.push_byte(HEX_UPPER[(b >> 4u8).to_u64()])
+    out.push_byte(HEX_UPPER[(b & 0x0Fu8).to_u64()])
+}
+
+/// Compute the byte length of the prefix containing at most `max_chars` Unicode scalar values
+/// (RFC 6570 §2.4.1). Never splits a multi-byte UTF-8 sequence.
+@inline
+priv fn truncate_prefix_utf8_len(s: str, max_chars: u64) -> u64 {
+    let n: u64 = s.len()
+    if max_chars >= n {
+        return n
+    }
+    let bytes: [u8] = s
+    let i: u64 = 0u64
+    let count: u64 = 0u64
+    while i < n && count < max_chars {
+        let step: u64 = std.text.scalar_len(bytes[i])
+        i = if step <= n - i { i + step } else { n }
+        count += 1u64
+    }
+    i
+}
+
+/// Append `text[0..limit]` to `out` encoding all bytes outside RFC 3986 `unreserved` (`UNRESERVED_LUT`).
+/// Uses contiguous range copying (`push_str_range`) for runs of unreserved bytes.
+priv fn encode_unreserved_into(mut out: std.bytes.Bytes, text: str, limit: u64) {
+    let bytes: [u8] = text
+    let n: u64 = if limit < bytes.len { limit } else { bytes.len }
+    out.reserve(n)
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if UNRESERVED_LUT[b.to_u64()] != 0u8 {
+            i += 1u64
+        } else {
+            if i > run_start {
+                out.push_str_range(text, run_start, i - run_start)
+            }
+            push_pct_byte(mut out, b)
+            i += 1u64
+            run_start = i
+        }
+    }
+    if n > run_start {
+        out.push_str_range(text, run_start, n - run_start)
+    }
+}
+
+/// Append `text[0..limit]` to `out` allowing RFC 3986 `unreserved / reserved` bytes
+/// (`RESERVED_PLUS_UNRESERVED_LUT`) and preserving existing valid `%XX` triplets verbatim
+/// (RFC 6570 §3.2.1 `allow = U+R`).
+priv fn encode_reserved_into(mut out: std.bytes.Bytes, text: str, limit: u64) {
+    let bytes: [u8] = text
+    let n: u64 = if limit < bytes.len { limit } else { bytes.len }
+    out.reserve(n)
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if RESERVED_PLUS_UNRESERVED_LUT[b.to_u64()] != 0u8 {
+            i += 1u64
+        } else if b == 37u8
+            && i + 2u64 < n
+            && HEX_DECODE[bytes[i + 1u64].to_u64()] != HEX_INVALID
+            && HEX_DECODE[bytes[i + 2u64].to_u64()] != HEX_INVALID
+        {
+            // Valid %XX triplet within the prefix/value: keep verbatim inside the run.
+            i += 3u64
+        } else {
+            if i > run_start {
+                out.push_str_range(text, run_start, i - run_start)
+            }
+            push_pct_byte(mut out, b)
+            i += 1u64
+            run_start = i
+        }
+    }
+    if n > run_start {
+        out.push_str_range(text, run_start, n - run_start)
+    }
+}
+
+/// Encode `text[0..limit]` using either `unreserved` (`allow_reserved == false`)
+/// or `unreserved / reserved / pct-encoded` (`allow_reserved == true`).
+@inline
+priv fn encode_value_into(mut out: std.bytes.Bytes, text: str, limit: u64, allow_reserved: bool) {
+    if allow_reserved {
+        encode_reserved_into(mut out, text, limit)
+    } else {
+        encode_unreserved_into(mut out, text, limit)
+    }
+}
+
+/// Append a validated RFC 6570 template literal to `out` per §3.1:
+/// ASCII URI characters and `%XX` triplets are copied directly; non-ASCII UTF-8 bytes
+/// (`ucschar` / `iprivate`) are percent-encoded as uppercase `%XX` octets.
+priv fn encode_literal_into(mut out: std.bytes.Bytes, text: str) {
+    if std.text.is_ascii(text) {
+        out.push_str(text)
+        return ()
+    }
+    let bytes: [u8] = text
+    let n: u64 = bytes.len
+    out.reserve(n)
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 128u8 {
+            i += 1u64
+        } else {
+            if i > run_start {
+                out.push_str_range(text, run_start, i - run_start)
+            }
+            push_pct_byte(mut out, b)
+            i += 1u64
+            run_start = i
+        }
+    }
+    if n > run_start {
+        out.push_str_range(text, run_start, n - run_start)
+    }
+}
+
+/// Expand a validated template literal to an owned `str` (helper for reverse extraction).
+priv fn expand_literal_str(text: str) -> str {
+    if std.text.is_ascii(text) {
+        return text.clone()
+    }
+    let bytes: [u8] = text
+    let n: u64 = bytes.len
+    let out: std.text.Builder = std.text.Builder.with_capacity(n + 8u64)
+    let run_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b < 128u8 {
+            i += 1u64
+        } else {
+            if i > run_start && text.is_char_boundary(run_start) && text.is_char_boundary(i) {
+                out.push_str_range(text, run_start, i - run_start)
+            }
+            out.push_byte(37u8)
+            let hi: u8 = HEX_UPPER[(b >> 4u8).to_u64()]
+            let lo: u8 = HEX_UPPER[(b & 0x0Fu8).to_u64()]
+            if hi < 128u8 { out.push_byte(hi) }
+            if lo < 128u8 { out.push_byte(lo) }
+            i += 1u64
+            run_start = i
+        }
+    }
+    if n > run_start && text.is_char_boundary(run_start) {
+        out.push_str_range(text, run_start, n - run_start)
+    }
+    out.finish()
+}
+
+/// Percent-decode `raw` and validate the resulting bytes as strict UTF-8.
+/// Returns `.None` if any `'%'` triplet is malformed or if decoded bytes are invalid UTF-8.
+pub fn pct_decode(raw: str) -> Option<str> {
+    pct_decode_bytes(raw)
+}
+
+/// Percent-decode a byte slice and validate strict UTF-8.
+priv fn pct_decode_bytes(raw: [u8]) -> Option<str> {
+    let n: u64 = raw.len
+    let has_pct: bool = for i in 0u64..n {
+        if raw[i] == 37u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_pct {
+        return try { .Some(std.text.from_utf8_slice(raw)?) } catch { std.Malformed { .. } => .None }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b == 37u8 {
+            if i + 2u64 >= n {
+                return .None
+            }
+            let hi: u8 = HEX_DECODE[raw[i + 1u64].to_u64()]
+            let lo: u8 = HEX_DECODE[raw[i + 2u64].to_u64()]
+            if hi == HEX_INVALID || lo == HEX_INVALID {
+                return .None
+            }
+            out.push_byte((hi << 4u8) | lo)
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
