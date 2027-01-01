@@ -1,0 +1,28 @@
+# uri-template (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 6570 URI Templates (Levels 1-4) compiler, expander, extractor/reverse matcher, and 100% official spec test coverage
+
+- Version: v0.1.0
+- Package name: uri_template
+- Install: `blood pkg add github:Blood-Libs/uri-template@v0.1.0 --name uri_template`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Web, HTTP & Email
+- Repository: https://github.com/Blood-Libs/uri-template
+- Docs: https://blood-libs.github.io/uri-template/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.011 ms vs Rust 0.027 ms (2.55x Rust/Blood)
+- WASM32: Blood 0.023 ms vs Rust 0.061 ms
+- Native ELF: Blood 226.6 KiB vs Rust 400.1 KiB (-43%)
+- Peak RSS: Blood 1896 KiB vs Rust 2160 KiB (-12%)
+
+## Modules (7 source files, 3726 LOC, 10 pub fn)
+- `ast.blood` (184 LOC, 0 pub fn, 5 pub types)
+- `encode.blood` (407 LOC, 1 pub fn, 0 pub types)
+- `error.blood` (84 LOC, 0 pub fn, 2 pub types)
+- `expand.blood` (235 LOC, 3 pub fn, 0 pub types)
+- `extract.blood` (866 LOC, 1 pub fn, 0 pub types)
+- `parser.blood` (311 LOC, 5 pub fn, 1 pub types)
+- `vars.blood` (327 LOC, 0 pub fn, 2 pub types)
